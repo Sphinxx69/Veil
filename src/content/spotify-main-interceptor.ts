@@ -16,6 +16,7 @@
   const trackedMedia = new Set<HTMLMediaElement>();
   const boundMedia = new WeakSet<HTMLMediaElement>();
   const MAX_TRACKED_MEDIA = 16;
+  const MAX_AD_DURATION_SEC = 65;
 
   // Anti-retry-loop rate limiter: bypass spoofing for 30s if the same ad URL is hit >4 times in 2s.
   const RATE_LIMIT_WINDOW_MS = 2000;
@@ -54,7 +55,7 @@
 
   const SAFE_PASSTHROUGH_RE = /gabo-receiver-service/i;
   const SPCLIENT_AD_ENDPOINT_RE =
-    /^https?:\/\/([a-z0-9-]+-)?spclient(\.wg)?\.spotify\.com\/(ads|ad-logic|ad-event)\//i;
+    /^https?:\/\/([a-z0-9-]+-)?spclient(\.wg)?\.spotify\.com\/ad-event\//i;
   const DIRECT_AUDIO_AD_RE =
     /^https?:\/\/(adstudio-assets\.scdn\.co\/mp3\/|mp3ad\.scdn\.co\/)/i;
   const STORAGE_RESOLVE_RE =
@@ -63,7 +64,7 @@
   const AD_MP3_STRING_RE_2 = /https?:\/\/[^\s"'\\]*\/mp3-ad\/[^\s"'\\]+/gi;
   const AD_EVENT_TRACKER_RE = /^https?:\/\/adeventtracker\.spotify\.com(?:\/|$)/i;
   const XHR_JSON_AD_RE =
-    /^(?:https?:\/\/(?:[a-z0-9-]+\.)*spotify\.com\/(?:ads|ad-logic)\/|https?:\/\/adeventtracker\.spotify\.com(?:\/|$))/i;
+    /^(?:https?:\/\/([a-z0-9-]+-)?spclient(\.wg)?\.spotify\.com\/ad-event\/|https?:\/\/adeventtracker\.spotify\.com(?:\/|$))/i;
   const XHR_MP3_AD_RE = /^https?:\/\/adstudio-assets\.scdn\.co\/mp3\//i;
   const MAX_STORAGE_RESOLVE_BYTES = 65_536;
 
@@ -163,8 +164,19 @@
     savedMediaState = null;
   }
 
-  function applyMediaWarp(): void {
+  function applyMediaWarp(): boolean {
+    let warped = false;
     for (const media of trackedMedia) {
+      // Never warp/skip paused media or normal tracks longer than an ad break.
+      if (
+        media.paused ||
+        !Number.isFinite(media.duration) ||
+        media.duration <= 1 ||
+        media.duration > MAX_AD_DURATION_SEC
+      ) {
+        continue;
+      }
+      warped = true;
       if (!savedMediaState) {
         savedMediaState = {
           muted: media.muted,
@@ -184,7 +196,7 @@
           // Step down safely.
         }
       }
-      if (Number.isFinite(media.duration) && media.duration > 1 && media.currentTime < media.duration - 0.25) {
+      if (media.currentTime < media.duration - 0.25) {
         try {
           media.currentTime = media.duration - 0.1;
         } catch {
@@ -192,6 +204,7 @@
         }
       }
     }
+    return warped;
   }
 
   function registerMediaElement(el: HTMLMediaElement): void {
@@ -206,8 +219,12 @@
     if (boundMedia.has(el)) return;
     boundMedia.add(el);
 
-    // Anti-chipmunk guard: force 1.0x whenever a new non-ad track initializes above 2x.
+    // Anti-chipmunk guard: immediately restore normal tracks when transitioning out of an ad.
     const guardSpeed = () => {
+      if (adWarpActive && Number.isFinite(el.duration) && el.duration > MAX_AD_DURATION_SEC) {
+        restoreAllMedia();
+        return;
+      }
       if (!adWarpActive && el.playbackRate > 2) {
         try {
           el.playbackRate = 1.0;
@@ -279,9 +296,10 @@
 
     if (data.type === 'VEIL_SPOTIFY_AD_ACTIVE') {
       if (data.active && activeBlockAndSkip && !circuitBreakerTripped) {
-        adWarpActive = true;
-        applyMediaWarp();
-        postToIsolated('SPOTIFY_WARP_APPLIED');
+        if (applyMediaWarp()) {
+          adWarpActive = true;
+          postToIsolated('SPOTIFY_WARP_APPLIED');
+        }
       } else {
         restoreAllMedia();
       }

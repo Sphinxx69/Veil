@@ -89,6 +89,8 @@ const AD_PANEL_SELECTOR =
 
 const EVAL_THROTTLE_MS = 500;
 const VISUAL_SLOT_THROTTLE_MS = 2000;
+const AD_CONFIRM_DELAY_MS = 450;
+const STRUCTURAL_CONTROLS_CONFIRM_MS = 900;
 const MAX_PANEL_CONTAINERS = 6;
 const MAX_LOCALE_NODES = 120;
 
@@ -108,6 +110,8 @@ let settings: VeilSettings | null = null;
 let isAdActive = false;
 let activeSignal: SpotifyAdSignal | null = null;
 let activeSignalDetail = '';
+let pendingAdSince: number | null = null;
+let pendingAdSignal: SpotifyAdSignal | null = null;
 let lastPositionText = '';
 let lastPositionAdvanceAt = 0;
 let domObserver: MutationObserver | null = null;
@@ -236,20 +240,31 @@ function isPlaybackActive(): boolean {
   return lastPositionAdvanceAt > 0 && Date.now() - lastPositionAdvanceAt < 2500;
 }
 
-function detectStructuralControls(): { active: boolean; signal?: SpotifyAdSignal; reason: string } {
-  const skipBack = document.querySelector('[data-testid="control-button-skip-back"]');
-  const skipForward = document.querySelector('[data-testid="control-button-skip-forward"]');
-  if (!skipBack || !skipForward) {
-    return { active: false, reason: '' };
-  }
-  if (!isButtonDisabled(skipBack) || !isButtonDisabled(skipForward)) {
-    return { active: false, reason: '' };
-  }
-  const nowPlaying =
+function getPlayerBarContainer(): Element | null {
+  return (
     document.querySelector('[data-testid="now-playing-widget"]') ||
     document.querySelector('[data-testid="now-playing-bar"]') ||
-    document.querySelector('footer');
-  if (nowPlaying && nowPlaying.querySelector(TRACK_LINK_SELECTOR)) {
+    document.querySelector('footer')
+  );
+}
+
+function hasNormalTrackLink(): boolean {
+  const nowPlaying = getPlayerBarContainer();
+  return Boolean(nowPlaying && nowPlaying.querySelector(TRACK_LINK_SELECTOR));
+}
+
+function areSkipControlsBothDisabled(): boolean {
+  const skipBack = document.querySelector('[data-testid="control-button-skip-back"]');
+  const skipForward = document.querySelector('[data-testid="control-button-skip-forward"]');
+  if (!skipBack || !skipForward) return false;
+  return isButtonDisabled(skipBack) && isButtonDisabled(skipForward);
+}
+
+function detectStructuralControls(): { active: boolean; signal?: SpotifyAdSignal; reason: string } {
+  if (!areSkipControlsBothDisabled()) {
+    return { active: false, reason: '' };
+  }
+  if (hasNormalTrackLink()) {
     return { active: false, reason: '' };
   }
   if (!isPlaybackActive()) {
@@ -302,6 +317,10 @@ function collectPanelContainers(): Element[] {
 }
 
 function detectLocalePanel(): { active: boolean; signal?: SpotifyAdSignal; reason: string } {
+  if (!isPlaybackActive()) {
+    return { active: false, reason: '' };
+  }
+
   const title = document.title || '';
   if (matchesLocalePattern(title)) {
     return {
@@ -325,6 +344,7 @@ function detectLocalePanel(): { active: boolean; signal?: SpotifyAdSignal; reaso
     }
   }
 
+  const skipDisabled = areSkipControlsBothDisabled();
   const panels = collectPanelContainers();
   let scannedNodes = 0;
   for (const panel of panels) {
@@ -337,6 +357,8 @@ function detectLocalePanel(): { active: boolean; signal?: SpotifyAdSignal; reaso
         reason: 'Matched localized ad break phrase in panel container',
       };
     }
+
+    if (!skipDisabled) continue;
 
     const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
     let node: Node | null;
@@ -364,6 +386,11 @@ function detectLocalePanel(): { active: boolean; signal?: SpotifyAdSignal; reaso
 }
 
 function detectAudioAd(): { active: boolean; signal?: SpotifyAdSignal; reason: string } {
+  // Hard veto: never warp or mute when a normal track/album/episode link is active in the player bar.
+  if (hasNormalTrackLink()) {
+    return { active: false, reason: '' };
+  }
+
   const controls = detectStructuralControls();
   if (controls.active) return controls;
 
@@ -455,6 +482,8 @@ function evaluateSpotifyState(): void {
   lastEvalAt = Date.now();
   try {
     if (!isEngineActive()) {
+      pendingAdSince = null;
+      pendingAdSignal = null;
       if (isAdActive) {
         const detail = activeSignalDetail;
         isAdActive = false;
@@ -473,8 +502,34 @@ function evaluateSpotifyState(): void {
 
     const detection = detectAudioAd();
     if (detection.active && !isAdActive) {
+      const signal: SpotifyAdSignal = detection.signal ?? 'STRUCTURAL_DOM';
+      if (signal !== 'STRUCTURAL_DOM') {
+        const confirmMs =
+          signal === 'STRUCTURAL_CONTROLS'
+            ? STRUCTURAL_CONTROLS_CONFIRM_MS
+            : AD_CONFIRM_DELAY_MS;
+        const now = Date.now();
+        if (pendingAdSince === null || pendingAdSignal !== signal) {
+          pendingAdSince = now;
+          pendingAdSignal = signal;
+          if (checkTimer === null) {
+            checkTimer = window.setTimeout(() => {
+              checkTimer = null;
+              if (isContextInvalidated()) return;
+              evaluateSpotifyState();
+            }, confirmMs);
+          }
+          return;
+        }
+        if (now - pendingAdSince < confirmMs) {
+          return;
+        }
+      }
+
+      pendingAdSince = null;
+      pendingAdSignal = null;
       isAdActive = true;
-      activeSignal = detection.signal ?? 'STRUCTURAL_DOM';
+      activeSignal = signal;
       activeSignalDetail = `[${activeSignal}] ${detection.reason}`;
       console.debug(`[Veil Spotify] Ad detected: ${activeSignalDetail}`);
       postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: true });
@@ -485,18 +540,22 @@ function evaluateSpotifyState(): void {
         detail: activeSignalDetail,
       });
       captureAdLeakTrace();
-    } else if (!detection.active && isAdActive) {
-      const detail = activeSignalDetail;
-      isAdActive = false;
-      activeSignal = null;
-      activeSignalDetail = '';
-      postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
-      void safeSendMessage({
-        type: 'SPOTIFY_AD_STATE',
-        active: false,
-        domain: hostname,
-        detail: detail || undefined,
-      });
+    } else if (!detection.active) {
+      pendingAdSince = null;
+      pendingAdSignal = null;
+      if (isAdActive) {
+        const detail = activeSignalDetail;
+        isAdActive = false;
+        activeSignal = null;
+        activeSignalDetail = '';
+        postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
+        void safeSendMessage({
+          type: 'SPOTIFY_AD_STATE',
+          active: false,
+          domain: hostname,
+          detail: detail || undefined,
+        });
+      }
     }
   } catch {
     // Guard evaluation must never throw into timers or page threads.
@@ -543,6 +602,8 @@ function startMonitoring(): void {
 function stopMonitoring(): void {
   domObserver?.disconnect();
   domObserver = null;
+  pendingAdSince = null;
+  pendingAdSignal = null;
   if (pollInterval !== null) {
     window.clearInterval(pollInterval);
     pollInterval = null;

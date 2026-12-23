@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Veil",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "description": "Post-load stealth ad neutralizer and fail-safe playback guard for Chromium and Microsoft Edge.",
   "minimum_chrome_version": "111",
   "permissions": [

@@ -10,7 +10,7 @@ Instead of aggressively breaking pages with naive network blocking, Veil lets st
 
 No coding or build tools are required.
 
-1. Download `veil-v2.0.0.zip` from the [Latest Release](https://github.com/Sphinxx69/Veil/releases/latest) and extract it to a permanent folder.
+1. Download `veil-v2.2.0.zip` from the [Latest Release](https://github.com/Sphinxx69/Veil/releases/latest) and extract it to a permanent folder.
 2. Open `edge://extensions` in Microsoft Edge (or `chrome://extensions` in Google Chrome).
 3. Toggle **Developer mode** ON.
 4. Click **Load unpacked** and select the extracted folder (the one containing `manifest.json`).
@@ -19,6 +19,10 @@ No coding or build tools are required.
 > Note: Keep the extracted folder on your computer while the extension is installed. Deleting or moving it will disable the unpacked extension until you reload it from the new path.
 
 ---
+
+## What Is New in v2.2.0
+
+- **Spotify Zero-Freeze Hotfix:** Removed blocking `document.createElement` / `window.Audio` / `HTMLMediaElement.prototype.play` hooks and playback JSON cloning, stopped blocking normal Akamai audio CDNs, tightened DOM observer scanning with a bounded `TreeWalker`, added a `2000ms` anti-retry rate limiter with `30s` cooldown, switched XHR spoofing to async `25ms` guarded dispatch, and routed direct ad-audio URLs to silent MP3 DNR redirects (`noop-0.5s.mp3`).
 
 ## What Is New in v2.0.0
 

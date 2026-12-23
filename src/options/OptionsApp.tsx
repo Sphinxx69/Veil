@@ -359,7 +359,7 @@ export function OptionsApp() {
                 }
               />
               <span className="rounded border border-hairline bg-surface px-1.5 py-[2px] font-mono text-[9px] tracking-[0.08em] text-ink-muted">
-                v2.0
+                v2.2
               </span>
             </div>
 

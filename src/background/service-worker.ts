@@ -1,181 +1,252 @@
 import {
   addCustomSelector,
+  clearDomainSelectors,
   getSettings,
+  getStorageIntegrityInfo,
   getTelemetry,
+  mergeSettings,
   removeCustomSelector,
   resetTelemetry,
   saveSettings,
   saveTelemetry,
 } from '../shared/storage';
 import {
+  DEFAULT_FAILSAFE_STATE,
+  DEFAULT_SNOOZE_MS,
+  DNR_SPOTIFY_RULESET_ID,
+  MAX_ACTIVITY_LOGS,
   STORAGE_KEYS,
   type ActionType,
+  type DiagnosticsSnapshot,
   type EngineId,
+  type FailSafeState,
   type RuntimeMessage,
   type RuntimeResponse,
   type TabRuntimeState,
   type TabStatus,
   type VeilSettings,
 } from '../shared/types';
-import { getLocalDateKey, isDomainWhitelisted, normalizeDomain, parseTabUrl } from '../shared/utils';
+import {
+  getLocalDateKey,
+  isDomainSnoozed,
+  isDomainWhitelisted,
+  normalizeDomain,
+  parseTabUrl,
+} from '../shared/utils';
 
 const SESSION_KEYS = {
   mutedTabs: 'veil_muted_tabs',
   tabStates: 'veil_tab_states',
   spotifyStarts: 'veil_spotify_ad_starts',
+  failSafe: 'veil_failsafe_state',
 } as const;
 
-const MAX_LOGS = 250;
+const SNOOZE_ALARM_PREFIX = 'veil_snooze:';
 const MAX_DAILY_KEYS = 14;
 
-const BADGE_BG_STEALTH = '#131918';
-const BADGE_TEXT_STEALTH = '#10B981';
-const BADGE_BG_ACTIVE = '#2A1F0E';
-const BADGE_TEXT_ACTIVE = '#F59E0B';
+const BADGE_BG = '#181A20';
+const BADGE_TEXT = '#ECEEF2';
 
-let mutedByVeilTabs = new Set<number>();
-let tabStates = new Map<number, TabRuntimeState>();
-let spotifyAdStartByTab = new Map<number, number>();
-let cachedSettings: VeilSettings | null = null;
-let sessionHydrated = false;
-let hydrationPromise: Promise<void> | null = null;
-
-// Serializes concurrent telemetry updates across tabs so counts never clobber each other.
+// Atomic queues prevent concurrent writes from overwriting state across tabs or wakeups.
 let telemetryQueue: Promise<void> = Promise.resolve();
+let sessionQueue: Promise<void> = Promise.resolve();
+
+interface SessionSnapshot {
+  mutedByVeilTabs: number[];
+  tabStates: Record<string, TabRuntimeState>;
+  spotifyAdStarts: Record<string, number>;
+  failSafe: FailSafeState;
+}
 
 function enqueueTelemetryWrite(task: () => Promise<void>): Promise<void> {
   telemetryQueue = telemetryQueue.then(task).catch((err) => {
-    console.warn('[Veil SW] Telemetry write failed:', err);
+    console.warn('[Veil SW] Telemetry queue error:', err);
   });
   return telemetryQueue;
 }
 
-async function ensureHydrated(): Promise<void> {
-  if (sessionHydrated) return;
-  if (!hydrationPromise) {
-    hydrationPromise = (async () => {
-      try {
-        cachedSettings = await getSettings();
-        if (chrome.storage.session) {
-          const data = await chrome.storage.session.get([
-            SESSION_KEYS.mutedTabs,
-            SESSION_KEYS.tabStates,
-            SESSION_KEYS.spotifyStarts,
-          ]);
-          const mutedArr = data[SESSION_KEYS.mutedTabs];
-          if (Array.isArray(mutedArr)) {
-            mutedByVeilTabs = new Set(mutedArr.filter((id): id is number => typeof id === 'number'));
-          }
-          const stateObj = data[SESSION_KEYS.tabStates];
-          if (stateObj && typeof stateObj === 'object') {
-            tabStates = new Map(
-              Object.entries(stateObj as Record<string, TabRuntimeState>).map(([k, v]) => [
-                Number(k),
-                v,
-              ])
-            );
-          }
-          const startObj = data[SESSION_KEYS.spotifyStarts];
-          if (startObj && typeof startObj === 'object') {
-            spotifyAdStartByTab = new Map(
-              Object.entries(startObj as Record<string, number>).map(([k, v]) => [Number(k), v])
-            );
-          }
-        }
-      } catch (err) {
-        console.warn('[Veil SW] Session hydration error:', err);
-      } finally {
-        sessionHydrated = true;
-      }
-    })();
-  }
-  await hydrationPromise;
+function enqueueSessionUpdate<T>(task: (snap: SessionSnapshot) => Promise<T> | T): Promise<T> {
+  const run = sessionQueue.then(async () => {
+    const snap = await readSession();
+    return task(snap);
+  });
+  sessionQueue = run.then(
+    () => undefined,
+    (err) => {
+      console.warn('[Veil SW] Session queue error:', err);
+    }
+  );
+  return run;
 }
 
-async function persistSession(): Promise<void> {
-  if (!chrome.storage.session) return;
-  const serializedStates: Record<string, TabRuntimeState> = {};
-  for (const [tabId, state] of tabStates.entries()) {
-    serializedStates[String(tabId)] = state;
+async function readSession(): Promise<SessionSnapshot> {
+  const empty: SessionSnapshot = {
+    mutedByVeilTabs: [],
+    tabStates: {},
+    spotifyAdStarts: {},
+    failSafe: { ...DEFAULT_FAILSAFE_STATE },
+  };
+  if (!chrome.storage.session) return empty;
+  try {
+    const raw = await chrome.storage.session.get([
+      SESSION_KEYS.mutedTabs,
+      SESSION_KEYS.tabStates,
+      SESSION_KEYS.spotifyStarts,
+      SESSION_KEYS.failSafe,
+    ]);
+    const mutedArr = Array.isArray(raw[SESSION_KEYS.mutedTabs])
+      ? (raw[SESSION_KEYS.mutedTabs] as unknown[]).filter(
+          (id): id is number => typeof id === 'number'
+        )
+      : [];
+    const tabStates =
+      raw[SESSION_KEYS.tabStates] && typeof raw[SESSION_KEYS.tabStates] === 'object'
+        ? (raw[SESSION_KEYS.tabStates] as Record<string, TabRuntimeState>)
+        : {};
+    const spotifyAdStarts =
+      raw[SESSION_KEYS.spotifyStarts] && typeof raw[SESSION_KEYS.spotifyStarts] === 'object'
+        ? (raw[SESSION_KEYS.spotifyStarts] as Record<string, number>)
+        : {};
+    const rawFail = raw[SESSION_KEYS.failSafe] as Partial<FailSafeState> | undefined;
+    const failSafe: FailSafeState = {
+      ...DEFAULT_FAILSAFE_STATE,
+      ...(rawFail && typeof rawFail === 'object' ? rawFail : {}),
+    };
+    return { mutedByVeilTabs: mutedArr, tabStates, spotifyAdStarts, failSafe };
+  } catch {
+    return empty;
   }
-  const serializedStarts: Record<string, number> = {};
-  for (const [tabId, ts] of spotifyAdStartByTab.entries()) {
-    serializedStarts[String(tabId)] = ts;
+}
+
+async function writeSession(partial: Partial<SessionSnapshot>): Promise<void> {
+  if (!chrome.storage.session) return;
+  const payload: Record<string, unknown> = {};
+  if (partial.mutedByVeilTabs !== undefined) {
+    payload[SESSION_KEYS.mutedTabs] = Array.from(new Set(partial.mutedByVeilTabs));
+  }
+  if (partial.tabStates !== undefined) {
+    payload[SESSION_KEYS.tabStates] = partial.tabStates;
+  }
+  if (partial.spotifyAdStarts !== undefined) {
+    payload[SESSION_KEYS.spotifyStarts] = partial.spotifyAdStarts;
+  }
+  if (partial.failSafe !== undefined) {
+    payload[SESSION_KEYS.failSafe] = partial.failSafe;
   }
   try {
-    await chrome.storage.session.set({
-      [SESSION_KEYS.mutedTabs]: Array.from(mutedByVeilTabs),
-      [SESSION_KEYS.tabStates]: serializedStates,
-      [SESSION_KEYS.spotifyStarts]: serializedStarts,
-    });
+    await chrome.storage.session.set(payload);
   } catch {
-    // Ignore transient session write errors on closing browser.
+    // Ignore transient errors during browser shutdown.
   }
 }
 
-async function getCurrentSettings(): Promise<VeilSettings> {
-  await ensureHydrated();
-  if (!cachedSettings) {
-    cachedSettings = await getSettings();
-  }
-  return cachedSettings;
-}
-
-function getOrCreateTabState(tabId: number, url?: string): TabRuntimeState {
-  const existing = tabStates.get(tabId);
-  if (existing) return existing;
+function makeDefaultTabState(tabId: number, url?: string, mutedByVeil = false): TabRuntimeState {
   const parsed = parseTabUrl(url);
-  const state: TabRuntimeState = {
+  return {
     tabId,
     domain: parsed.hostname,
     engine: parsed.engine,
     count: 0,
     status: parsed.restricted ? 'SYSTEM' : 'STEALTH',
-    mutedByVeil: mutedByVeilTabs.has(tabId),
+    mutedByVeil,
     updatedAt: Date.now(),
   };
-  tabStates.set(tabId, state);
-  return state;
 }
 
-async function updateTabBadge(tabId: number): Promise<void> {
-  const settings = await getCurrentSettings();
-  const state = tabStates.get(tabId);
+async function recoverOrphanedMutedTabs(): Promise<void> {
+  await enqueueSessionUpdate(async (snap) => {
+    if (snap.mutedByVeilTabs.length === 0) return;
+    for (const tabId of snap.mutedByVeilTabs) {
+      await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+      const key = String(tabId);
+      if (snap.tabStates[key]) {
+        snap.tabStates[key] = {
+          ...snap.tabStates[key],
+          mutedByVeil: false,
+          status: snap.tabStates[key].status === 'MUTING' ? 'STEALTH' : snap.tabStates[key].status,
+          updatedAt: Date.now(),
+        };
+      }
+      delete snap.spotifyAdStarts[key];
+    }
+    await writeSession({
+      mutedByVeilTabs: [],
+      tabStates: snap.tabStates,
+      spotifyAdStarts: snap.spotifyAdStarts,
+    });
+  });
+}
+
+async function syncSpotifyDnrRuleset(): Promise<boolean> {
+  if (!chrome.declarativeNetRequest?.updateEnabledRulesets) return false;
+  const settings = await getSettings();
+  const snap = await readSession();
+  const spotifyWhitelisted = isDomainWhitelisted('open.spotify.com', settings.whitelistedDomains);
+  const spotifySnoozed = Boolean(isDomainSnoozed('open.spotify.com', settings.snoozedDomains));
+
+  const shouldEnable =
+    settings.globalEnabled &&
+    !settings.safeMode &&
+    settings.spotifyGuardEnabled &&
+    settings.spotifyMode === 'block_and_skip' &&
+    !spotifyWhitelisted &&
+    !spotifySnoozed &&
+    !snap.failSafe.spotifyCircuitBreakerTripped;
+
+  try {
+    await chrome.declarativeNetRequest.updateEnabledRulesets(
+      shouldEnable
+        ? { enableRulesetIds: [DNR_SPOTIFY_RULESET_ID] }
+        : { disableRulesetIds: [DNR_SPOTIFY_RULESET_ID] }
+    );
+  } catch (err) {
+    console.warn('[Veil SW] DNR update failed:', err);
+  }
+
+  await enqueueSessionUpdate(async (current) => {
+    current.failSafe = {
+      ...current.failSafe,
+      dnrSpotifyActive: shouldEnable,
+      updatedAt: Date.now(),
+    };
+    await writeSession({ failSafe: current.failSafe });
+  });
+
+  return shouldEnable;
+}
+
+async function updateTabBadge(tabId: number, explicitState?: TabRuntimeState): Promise<void> {
+  const settings = await getSettings();
+  let state = explicitState;
+  if (!state) {
+    const snap = await readSession();
+    state = snap.tabStates[String(tabId)];
+  }
   if (!state || state.engine === 'system') {
     await chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
     return;
   }
 
-  const isActiveTransition = state.status === 'WARPING' || state.status === 'MUTING';
-  if (!settings.showBadgeCount && !isActiveTransition) {
-    await chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
-    return;
-  }
+  const snoozed = Boolean(isDomainSnoozed(state.domain, settings.snoozedDomains));
+  const whitelisted = isDomainWhitelisted(state.domain, settings.whitelistedDomains);
+  const paused = !settings.globalEnabled || whitelisted || snoozed;
 
-  const domainPaused =
-    !settings.globalEnabled || isDomainWhitelisted(state.domain, settings.whitelistedDomains);
-  if (domainPaused) {
-    await chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
-    return;
-  }
-
-  if (isActiveTransition) {
-    const label = state.status === 'WARPING' ? '16x' : 'M';
-    await chrome.action.setBadgeBackgroundColor({ tabId, color: BADGE_BG_ACTIVE }).catch(() => {});
-    await chrome.action.setBadgeTextColor?.({ tabId, color: BADGE_TEXT_ACTIVE }).catch(() => {});
-    await chrome.action.setBadgeText({ tabId, text: label }).catch(() => {});
-    return;
-  }
-
-  if (state.count <= 0) {
+  if (!settings.showBadgeCount || paused || state.count <= 0) {
     await chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
     return;
   }
 
   const text = state.count > 999 ? '999+' : String(state.count);
-  await chrome.action.setBadgeBackgroundColor({ tabId, color: BADGE_BG_STEALTH }).catch(() => {});
-  await chrome.action.setBadgeTextColor?.({ tabId, color: BADGE_TEXT_STEALTH }).catch(() => {});
+  await chrome.action.setBadgeBackgroundColor({ tabId, color: BADGE_BG }).catch(() => {});
+  await chrome.action.setBadgeTextColor?.({ tabId, color: BADGE_TEXT }).catch(() => {});
   await chrome.action.setBadgeText({ tabId, text }).catch(() => {});
+}
+
+async function refreshAllBadges(): Promise<void> {
+  const snap = await readSession();
+  for (const state of Object.values(snap.tabStates)) {
+    await updateTabBadge(state.tabId, state);
+  }
 }
 
 async function recordEvent(params: {
@@ -192,13 +263,19 @@ async function recordEvent(params: {
   const timeDelta = Math.max(0, Math.round(params.timeSavedMs));
 
   if (typeof params.tabId === 'number') {
-    const state = getOrCreateTabState(params.tabId);
-    state.domain = cleanDomain;
-    state.engine = params.engine;
-    state.count += countDelta;
-    state.updatedAt = Date.now();
-    await persistSession();
-    await updateTabBadge(params.tabId);
+    const tabId = params.tabId;
+    const updatedState = await enqueueSessionUpdate(async (snap) => {
+      const key = String(tabId);
+      const state = snap.tabStates[key] ?? makeDefaultTabState(tabId);
+      state.domain = cleanDomain;
+      state.engine = params.engine;
+      state.count += countDelta;
+      state.updatedAt = Date.now();
+      snap.tabStates[key] = state;
+      await writeSession({ tabStates: snap.tabStates });
+      return state;
+    });
+    await updateTabBadge(tabId, updatedState);
   }
 
   await enqueueTelemetryWrite(async () => {
@@ -222,7 +299,6 @@ async function recordEvent(params: {
     existingDay[params.engine] += countDelta;
     telemetry.dailyStats[todayKey] = existingDay;
 
-    // Trim old daily buckets to keep storage compact.
     const sortedKeys = Object.keys(telemetry.dailyStats).sort();
     while (sortedKeys.length > MAX_DAILY_KEYS) {
       const oldest = sortedKeys.shift();
@@ -235,12 +311,12 @@ async function recordEvent(params: {
       domain: cleanDomain,
       engine: params.engine,
       action: params.action,
-      detail: params.detail,
+      detail: params.detail.slice(0, 240),
       count: countDelta,
       timeSavedMs: timeDelta,
     });
-    if (telemetry.logs.length > MAX_LOGS) {
-      telemetry.logs.length = MAX_LOGS;
+    if (telemetry.logs.length > MAX_ACTIVITY_LOGS) {
+      telemetry.logs.length = MAX_ACTIVITY_LOGS;
     }
 
     await saveTelemetry(telemetry);
@@ -253,61 +329,84 @@ async function handleSpotifyAdState(
   domain?: string,
   detail?: string
 ): Promise<void> {
-  await ensureHydrated();
-  const state = getOrCreateTabState(tabId);
-  state.domain = normalizeDomain(domain || 'open.spotify.com') || 'open.spotify.com';
-  state.engine = 'spotify';
-  state.updatedAt = Date.now();
+  const cleanDomain = normalizeDomain(domain || 'open.spotify.com') || 'open.spotify.com';
 
   if (active) {
-    if (!spotifyAdStartByTab.has(tabId)) {
-      spotifyAdStartByTab.set(tabId, Date.now());
-    }
-    state.status = 'MUTING';
-
-    // Respect user-initiated mute state: only track tabs that Veil muted itself.
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      if (!tab.mutedInfo?.muted && !mutedByVeilTabs.has(tabId)) {
-        await chrome.tabs.update(tabId, { muted: true });
-        mutedByVeilTabs.add(tabId);
-        state.mutedByVeil = true;
+    const nextState = await enqueueSessionUpdate(async (snap) => {
+      const key = String(tabId);
+      const state = snap.tabStates[key] ?? makeDefaultTabState(tabId);
+      state.domain = cleanDomain;
+      state.engine = 'spotify';
+      state.status = 'MUTING';
+      state.updatedAt = Date.now();
+      if (!snap.spotifyAdStarts[key]) {
+        snap.spotifyAdStarts[key] = Date.now();
       }
-    } catch {
-      // Tab closed before mute completed.
-    }
 
-    await persistSession();
-    await updateTabBadge(tabId);
+      // Never override manual tab muting; track only tabs muted by Veil itself.
+      const mutedSet = new Set(snap.mutedByVeilTabs);
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (!tab.mutedInfo?.muted && !mutedSet.has(tabId)) {
+          await chrome.tabs.update(tabId, { muted: true });
+          mutedSet.add(tabId);
+          state.mutedByVeil = true;
+        }
+      } catch {
+        // Tab may have closed.
+      }
+
+      snap.tabStates[key] = state;
+      await writeSession({
+        mutedByVeilTabs: Array.from(mutedSet),
+        tabStates: snap.tabStates,
+        spotifyAdStarts: snap.spotifyAdStarts,
+      });
+      return state;
+    });
+    await updateTabBadge(tabId, nextState);
     return;
   }
 
-  const startedAt = spotifyAdStartByTab.get(tabId);
-  spotifyAdStartByTab.delete(tabId);
-  state.status = 'STEALTH';
+  const { startedAt, state } = await enqueueSessionUpdate(async (snap) => {
+    const key = String(tabId);
+    const adStart = snap.spotifyAdStarts[key];
+    delete snap.spotifyAdStarts[key];
 
-  if (mutedByVeilTabs.has(tabId)) {
-    mutedByVeilTabs.delete(tabId);
-    state.mutedByVeil = false;
-    try {
-      await chrome.tabs.update(tabId, { muted: false });
-    } catch {
-      // Tab may have been closed.
+    const current = snap.tabStates[key] ?? makeDefaultTabState(tabId);
+    current.domain = cleanDomain;
+    current.engine = 'spotify';
+    current.status = 'STEALTH';
+    current.updatedAt = Date.now();
+
+    const mutedSet = new Set(snap.mutedByVeilTabs);
+    if (mutedSet.has(tabId)) {
+      mutedSet.delete(tabId);
+      current.mutedByVeil = false;
+      await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
     }
-  }
 
-  await persistSession();
-  await updateTabBadge(tabId);
+    snap.tabStates[key] = current;
+    await writeSession({
+      mutedByVeilTabs: Array.from(mutedSet),
+      tabStates: snap.tabStates,
+      spotifyAdStarts: snap.spotifyAdStarts,
+    });
+    return { startedAt: adStart, state: current };
+  });
+
+  await updateTabBadge(tabId, state);
 
   if (typeof startedAt === 'number') {
     const durationMs = Math.max(0, Date.now() - startedAt);
     const seconds = Math.round(durationMs / 1000);
     await recordEvent({
       tabId,
-      domain: state.domain,
+      domain: cleanDomain,
       engine: 'spotify',
       action: 'SPOTIFY_MUTE',
-      detail: detail || (seconds > 0 ? `Muted audio ad for ${seconds}s` : 'Muted audio ad via tab guard'),
+      detail:
+        detail || (seconds > 0 ? `Muted audio ad for ${seconds}s` : 'Muted audio ad via tab guard'),
       count: 1,
       timeSavedMs: durationMs,
     });
@@ -315,73 +414,187 @@ async function handleSpotifyAdState(
 }
 
 async function handleYoutubeWarpState(tabId: number, active: boolean, domain?: string): Promise<void> {
-  await ensureHydrated();
-  const state = getOrCreateTabState(tabId);
-  state.domain = normalizeDomain(domain || 'youtube.com') || 'youtube.com';
-  state.engine = 'youtube';
-  state.status = active ? 'WARPING' : 'STEALTH';
-  state.updatedAt = Date.now();
-  await persistSession();
-  await updateTabBadge(tabId);
+  const state = await enqueueSessionUpdate(async (snap) => {
+    const key = String(tabId);
+    const current = snap.tabStates[key] ?? makeDefaultTabState(tabId);
+    current.domain = normalizeDomain(domain || 'youtube.com') || 'youtube.com';
+    current.engine = 'youtube';
+    current.status = active ? 'WARPING' : 'STEALTH';
+    current.updatedAt = Date.now();
+    snap.tabStates[key] = current;
+    await writeSession({ tabStates: snap.tabStates });
+    return current;
+  });
+  await updateTabBadge(tabId, state);
+}
+
+async function notifyDomainTabs(domain: string, message: RuntimeMessage): Promise<void> {
+  const target = normalizeDomain(domain);
+  if (!target) return;
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (typeof tab.id !== 'number' || !tab.url) continue;
+      const parsed = parseTabUrl(tab.url);
+      if (
+        !parsed.restricted &&
+        (parsed.hostname === target || parsed.hostname.endsWith(`.${target}`))
+      ) {
+        await chrome.tabs.sendMessage(tab.id, message).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore tab broadcast failures.
+  }
+}
+
+async function snoozeDomain(domain: string, durationMs = DEFAULT_SNOOZE_MS): Promise<VeilSettings> {
+  const clean = normalizeDomain(domain);
+  const current = await getSettings();
+  if (!clean) return current;
+  const clampedMs = Math.max(10_000, Math.min(24 * 60 * 60 * 1000, Math.round(durationMs)));
+  const snoozeUntil = Date.now() + clampedMs;
+
+  const updated = await saveSettings({
+    ...current,
+    snoozedDomains: {
+      ...current.snoozedDomains,
+      [clean]: snoozeUntil,
+    },
+  });
+
+  if (chrome.alarms?.create) {
+    chrome.alarms.create(`${SNOOZE_ALARM_PREFIX}${clean}`, { when: snoozeUntil });
+  }
+
+  await notifyDomainTabs(clean, { type: 'RESTORE_PAGE' });
+  await syncSpotifyDnrRuleset();
+  await refreshAllBadges();
+  return updated;
+}
+
+async function cancelSnooze(domain: string): Promise<VeilSettings> {
+  const clean = normalizeDomain(domain);
+  const current = await getSettings();
+  if (!clean) return current;
+
+  const nextSnoozed = { ...current.snoozedDomains };
+  delete nextSnoozed[clean];
+  const updated = await saveSettings({ ...current, snoozedDomains: nextSnoozed });
+
+  if (chrome.alarms?.clear) {
+    await chrome.alarms.clear(`${SNOOZE_ALARM_PREFIX}${clean}`).catch(() => {});
+  }
+
+  await notifyDomainTabs(clean, { type: 'SNOOZE_EXPIRED', domain: clean });
+  await syncSpotifyDnrRuleset();
+  await refreshAllBadges();
+  return updated;
+}
+
+async function getDiagnosticsSnapshot(): Promise<DiagnosticsSnapshot> {
+  const [settings, snap, integrity] = await Promise.all([
+    getSettings(),
+    readSession(),
+    getStorageIntegrityInfo(),
+  ]);
+  return {
+    serviceWorkerAlive: true,
+    dnrSpotifyActive: snap.failSafe.dnrSpotifyActive,
+    youtubeSeekDegraded: snap.failSafe.youtubeSeekDegraded,
+    youtubeSeekStallCount: snap.failSafe.youtubeSeekStallCount,
+    spotifyCircuitBreakerTripped: snap.failSafe.spotifyCircuitBreakerTripped,
+    spotifyBreakerReason: snap.failSafe.spotifyBreakerReason,
+    webCpuThrottleMs: snap.failSafe.webCpuThrottleMs,
+    webCpuBackoffActive: snap.failSafe.webCpuBackoffActive,
+    mutedTabCount: snap.mutedByVeilTabs.length,
+    snoozedDomains: settings.snoozedDomains,
+    storageBytesUsed: integrity.bytesUsed,
+    storageValid: integrity.valid,
+  };
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   void (async () => {
     const settings = await getSettings();
-    await saveSettings(settings);
+    await saveSettings(mergeSettings(settings));
     const telemetry = await getTelemetry();
     await saveTelemetry(telemetry);
+    await recoverOrphanedMutedTabs();
+    await syncSpotifyDnrRuleset();
   })();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void (async () => {
+    await recoverOrphanedMutedTabs();
+    await syncSpotifyDnrRuleset();
+  })();
+});
+
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (!alarm.name.startsWith(SNOOZE_ALARM_PREFIX)) return;
+  const domain = alarm.name.slice(SNOOZE_ALARM_PREFIX.length);
+  void cancelSnooze(domain);
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== 'local') return;
-  if (STORAGE_KEYS.settings in changes) {
-    cachedSettings = changes[STORAGE_KEYS.settings].newValue as VeilSettings;
-    void (async () => {
-      await ensureHydrated();
-      for (const tabId of tabStates.keys()) {
-        await updateTabBadge(tabId);
-      }
-    })();
-  }
+  if (areaName !== 'local' || !(STORAGE_KEYS.settings in changes)) return;
+  void (async () => {
+    await syncSpotifyDnrRuleset();
+    await refreshAllBadges();
+  })();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  void (async () => {
-    await ensureHydrated();
-    mutedByVeilTabs.delete(tabId);
-    tabStates.delete(tabId);
-    spotifyAdStartByTab.delete(tabId);
-    await persistSession();
-  })();
+  void enqueueSessionUpdate(async (snap) => {
+    const key = String(tabId);
+    const mutedSet = new Set(snap.mutedByVeilTabs);
+    mutedSet.delete(tabId);
+    delete snap.tabStates[key];
+    delete snap.spotifyAdStarts[key];
+    await writeSession({
+      mutedByVeilTabs: Array.from(mutedSet),
+      tabStates: snap.tabStates,
+      spotifyAdStarts: snap.spotifyAdStarts,
+    });
+  });
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status !== 'loading' || !tab.url) return;
   void (async () => {
-    await ensureHydrated();
     const parsed = parseTabUrl(tab.url);
+    const nextState = await enqueueSessionUpdate(async (snap) => {
+      const key = String(tabId);
+      const mutedSet = new Set(snap.mutedByVeilTabs);
 
-    // If a tab leaves Spotify Web while muted by Veil, restore audio cleanly.
-    if (mutedByVeilTabs.has(tabId) && parsed.engine !== 'spotify') {
-      mutedByVeilTabs.delete(tabId);
-      spotifyAdStartByTab.delete(tabId);
-      await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
-    }
+      // Unmute if the user navigates a Veil-muted tab away from Spotify Web.
+      if (mutedSet.has(tabId) && parsed.engine !== 'spotify') {
+        mutedSet.delete(tabId);
+        delete snap.spotifyAdStarts[key];
+        await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+      }
 
-    const status: TabStatus = parsed.restricted ? 'SYSTEM' : 'STEALTH';
-    tabStates.set(tabId, {
-      tabId,
-      domain: parsed.hostname,
-      engine: parsed.engine,
-      count: 0,
-      status,
-      mutedByVeil: mutedByVeilTabs.has(tabId),
-      updatedAt: Date.now(),
+      const status: TabStatus = parsed.restricted ? 'SYSTEM' : 'STEALTH';
+      const state: TabRuntimeState = {
+        tabId,
+        domain: parsed.hostname,
+        engine: parsed.engine,
+        count: 0,
+        status,
+        mutedByVeil: mutedSet.has(tabId),
+        updatedAt: Date.now(),
+      };
+      snap.tabStates[key] = state;
+      await writeSession({
+        mutedByVeilTabs: Array.from(mutedSet),
+        tabStates: snap.tabStates,
+        spotifyAdStarts: snap.spotifyAdStarts,
+      });
+      return state;
     });
-    await persistSession();
-    await updateTabBadge(tabId);
+    await updateTabBadge(tabId, nextState);
   })();
 });
 
@@ -391,7 +604,6 @@ chrome.runtime.onMessage.addListener(
 
     void (async () => {
       try {
-        await ensureHydrated();
         switch (message.type) {
           case 'REPORT_EVENT': {
             await recordEvent({
@@ -429,22 +641,77 @@ chrome.runtime.onMessage.addListener(
           }
 
           case 'GET_TAB_STATE': {
-            const state = tabStates.get(message.tabId) ?? null;
-            sendResponse({ ok: true, data: state });
+            const snap = await readSession();
+            sendResponse({ ok: true, data: snap.tabStates[String(message.tabId)] ?? null });
+            break;
+          }
+
+          case 'SNOOZE_DOMAIN': {
+            const updated = await snoozeDomain(message.domain, message.durationMs);
+            sendResponse({ ok: true, data: updated });
+            break;
+          }
+
+          case 'CANCEL_SNOOZE': {
+            const updated = await cancelSnooze(message.domain);
+            sendResponse({ ok: true, data: updated });
             break;
           }
 
           case 'ADD_CUSTOM_SELECTOR': {
             const updated = await addCustomSelector(message.domain, message.selector);
-            cachedSettings = updated;
             sendResponse({ ok: true, data: updated });
             break;
           }
 
           case 'REMOVE_CUSTOM_SELECTOR': {
             const updated = await removeCustomSelector(message.domain, message.selector);
-            cachedSettings = updated;
             sendResponse({ ok: true, data: updated });
+            break;
+          }
+
+          case 'CLEAR_DOMAIN_SELECTORS': {
+            const updated = await clearDomainSelectors(message.domain);
+            sendResponse({ ok: true, data: updated });
+            break;
+          }
+
+          case 'REPORT_FAILSAFE_STATUS': {
+            const nextBreakerTripped = await enqueueSessionUpdate(async (snap) => {
+              snap.failSafe = {
+                ...snap.failSafe,
+                ...message.patch,
+                updatedAt: Date.now(),
+              };
+              await writeSession({ failSafe: snap.failSafe });
+              return message.patch.spotifyCircuitBreakerTripped === true;
+            });
+            if (nextBreakerTripped) {
+              await syncSpotifyDnrRuleset();
+            }
+            sendResponse({ ok: true });
+            break;
+          }
+
+          case 'RESET_SPOTIFY_BREAKER': {
+            await enqueueSessionUpdate(async (snap) => {
+              snap.failSafe = {
+                ...snap.failSafe,
+                spotifyCircuitBreakerTripped: false,
+                spotifyBreakerReason: null,
+                updatedAt: Date.now(),
+              };
+              await writeSession({ failSafe: snap.failSafe });
+            });
+            await syncSpotifyDnrRuleset();
+            await notifyDomainTabs('open.spotify.com', { type: 'BREAKER_RESET' });
+            sendResponse({ ok: true });
+            break;
+          }
+
+          case 'GET_DIAGNOSTICS': {
+            const diagnostics = await getDiagnosticsSnapshot();
+            sendResponse({ ok: true, data: diagnostics });
             break;
           }
 
@@ -452,11 +719,13 @@ chrome.runtime.onMessage.addListener(
             await enqueueTelemetryWrite(async () => {
               await resetTelemetry();
             });
-            for (const state of tabStates.values()) {
-              state.count = 0;
-              await updateTabBadge(state.tabId);
-            }
-            await persistSession();
+            await enqueueSessionUpdate(async (snap) => {
+              for (const state of Object.values(snap.tabStates)) {
+                state.count = 0;
+              }
+              await writeSession({ tabStates: snap.tabStates });
+            });
+            await refreshAllBadges();
             sendResponse({ ok: true });
             break;
           }

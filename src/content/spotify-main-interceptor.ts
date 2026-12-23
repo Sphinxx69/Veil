@@ -1,63 +1,222 @@
-// Optional Layer 3 MAIN-world payload neutralizer for Spotify Web.
-// Strictly fail-safe and disabled by default; falls back to native network calls on any error.
+// Spotify Web Layer 1 (fetch/XHR 200 OK spoofer) + Layer 2 (media warp & anti-chipmunk reset)
+// + Automatic Session Circuit Breaker. Runs in MAIN world at document_start.
 (() => {
   const win = window as Window & { __VEIL_SPOTIFY_MAIN__?: boolean };
   if (win.__VEIL_SPOTIFY_MAIN__) return;
   win.__VEIL_SPOTIFY_MAIN__ = true;
 
-  let deepSkipEnabled = false;
+  let activeBlockAndSkip = false;
+  let circuitBreakerTripped = false;
+  let consecutiveErrors = 0;
+  let adWarpActive = false;
+  let savedMediaState: { muted: boolean; playbackRate: number } | null = null;
+  let freezeTimer: number | null = null;
 
-  const AD_SLOT_PATTERNS = [
-    /spclient\.wg\.spotify\.com\/ads\//i,
-    /spclient\.wg\.spotify\.com\/ad-logic\//i,
-    /spclient\.wg\.spotify\.com\/gabo-receiver-service\/v3\/events/i,
-    /audio-ak-spotify-com.*\/ad/i,
-    /\/api\/v1\/ad-slots/i,
+  const trackedMedia = new Set<HTMLMediaElement>();
+  const boundMedia = new WeakSet<HTMLMediaElement>();
+
+  const STRICT_AD_ENDPOINTS = [
+    /^https?:\/\/spclient\.wg\.spotify\.com\/ads\//i,
+    /^https?:\/\/spclient\.wg\.spotify\.com\/ad-logic\//i,
+    /^https?:\/\/spclient\.wg\.spotify\.com\/gabo-receiver-service\//i,
+    /^https?:\/\/adeventtracker\.spotify\.com(?:\/|$)/i,
   ];
 
-  function isAdEndpoint(url: string): boolean {
+  function isStrictAdEndpoint(url: string): boolean {
     if (!url) return false;
-    return AD_SLOT_PATTERNS.some((pattern) => pattern.test(url));
+    return STRICT_AD_ENDPOINTS.some((re) => re.test(url));
   }
 
-  function reportDeepSkip(detail: string): void {
+  function postToIsolated(type: string, extra?: Record<string, unknown>): void {
     try {
       window.postMessage(
-        {
-          source: 'VEIL_MAIN',
-          type: 'VEIL_DEEP_SKIP_HIT',
-          detail,
-        },
+        { source: 'VEIL_MAIN', type, ...extra },
         window.location.origin
       );
     } catch {
-      // Never allow messaging errors to interfere with playback.
+      // Never let bridge errors impact audio playback.
     }
   }
+
+  function tripBreaker(reason: string): void {
+    if (circuitBreakerTripped) return;
+    circuitBreakerTripped = true;
+    activeBlockAndSkip = false;
+    if (freezeTimer !== null) {
+      window.clearTimeout(freezeTimer);
+      freezeTimer = null;
+    }
+    restoreAllMedia();
+    postToIsolated('SPOTIFY_CIRCUIT_BREAKER', { reason });
+  }
+
+  function recordLayer1Error(err: unknown): void {
+    consecutiveErrors += 1;
+    if (consecutiveErrors >= 3) {
+      const msg = err instanceof Error ? err.message : 'Repeated intercept exceptions';
+      tripBreaker(msg);
+    }
+  }
+
+  function restoreAllMedia(): void {
+    adWarpActive = false;
+    for (const media of trackedMedia) {
+      try {
+        media.playbackRate = 1.0;
+        if (savedMediaState) {
+          media.muted = savedMediaState.muted;
+        }
+      } catch {
+        // Ignore detached media errors.
+      }
+    }
+    savedMediaState = null;
+  }
+
+  function applyMediaWarp(): void {
+    for (const media of trackedMedia) {
+      if (!savedMediaState) {
+        savedMediaState = {
+          muted: media.muted,
+          playbackRate: media.playbackRate > 0 && media.playbackRate <= 2 ? media.playbackRate : 1.0,
+        };
+      }
+      try {
+        media.muted = true;
+      } catch {
+        // Ignore lock errors.
+      }
+      for (const rate of [16, 8, 4]) {
+        try {
+          media.playbackRate = rate;
+          break;
+        } catch {
+          // Step down safely.
+        }
+      }
+      if (Number.isFinite(media.duration) && media.duration > 1 && media.currentTime < media.duration - 0.25) {
+        try {
+          media.currentTime = media.duration - 0.1;
+        } catch {
+          // Ignore unseekable stream.
+        }
+      }
+    }
+  }
+
+  function registerMediaElement(el: HTMLMediaElement): void {
+    trackedMedia.add(el);
+    if (boundMedia.has(el)) return;
+    boundMedia.add(el);
+
+    // Anti-chipmunk guard: force 1.0x whenever a new non-ad track initializes above 2x.
+    const guardSpeed = () => {
+      if (!adWarpActive && el.playbackRate > 2) {
+        try {
+          el.playbackRate = 1.0;
+        } catch {
+          // Ignore lock error.
+        }
+      }
+    };
+    el.addEventListener('loadedmetadata', guardSpeed);
+    el.addEventListener('emptied', guardSpeed);
+    el.addEventListener('durationchange', guardSpeed);
+  }
+
+  function scheduleFreezeWatchdog(): void {
+    if (freezeTimer !== null || !activeBlockAndSkip || circuitBreakerTripped) return;
+    freezeTimer = window.setTimeout(() => {
+      freezeTimer = null;
+      if (!activeBlockAndSkip || circuitBreakerTripped) return;
+      for (const media of trackedMedia) {
+        if (media.paused && media.currentTime === 0 && media.readyState >= 1) {
+          tripBreaker('Post-intercept playback freeze detected at 0:00');
+          return;
+        }
+      }
+    }, 4000);
+  }
+
+  // Hook media creation and playback so Spotify Web's internal audio element is tracked reliably.
+  const nativeCreateElement = document.createElement.bind(document);
+  document.createElement = function veilCreateElement(
+    tagName: string,
+    options?: ElementCreationOptions
+  ): HTMLElement {
+    const el = nativeCreateElement(tagName, options);
+    try {
+      const lower = typeof tagName === 'string' ? tagName.toLowerCase() : '';
+      if ((lower === 'audio' || lower === 'video') && el instanceof HTMLMediaElement) {
+        registerMediaElement(el);
+      }
+    } catch {
+      // Never break DOM creation.
+    }
+    return el;
+  };
+
+  const nativePlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function veilPlay(this: HTMLMediaElement): Promise<void> {
+    try {
+      registerMediaElement(this);
+      if (freezeTimer !== null && !this.paused) {
+        window.clearTimeout(freezeTimer);
+        freezeTimer = null;
+      }
+    } catch {
+      // Ignore tracking errors.
+    }
+    return nativePlay.call(this);
+  };
 
   window.addEventListener('message', (event: MessageEvent) => {
     if (event.origin !== window.location.origin) return;
-    const data = event.data as { source?: string; type?: string; enabled?: boolean } | null;
-    if (!data || data.source !== 'VEIL_ISOLATED' || data.type !== 'VEIL_DEEP_SKIP_CONFIG') return;
-    deepSkipEnabled = Boolean(data.enabled);
+    const data = event.data as {
+      source?: string;
+      type?: string;
+      enabled?: boolean;
+      active?: boolean;
+    } | null;
+    if (!data || data.source !== 'VEIL_ISOLATED') return;
+
+    if (data.type === 'VEIL_SPOTIFY_CONFIG') {
+      activeBlockAndSkip = Boolean(data.enabled) && !circuitBreakerTripped;
+      if (!activeBlockAndSkip && adWarpActive) {
+        restoreAllMedia();
+      }
+      return;
+    }
+
+    if (data.type === 'VEIL_SPOTIFY_RESET_BREAKER') {
+      circuitBreakerTripped = false;
+      consecutiveErrors = 0;
+      activeBlockAndSkip = Boolean(data.enabled);
+      return;
+    }
+
+    if (data.type === 'VEIL_SPOTIFY_AD_ACTIVE') {
+      if (data.active && activeBlockAndSkip && !circuitBreakerTripped) {
+        adWarpActive = true;
+        applyMediaWarp();
+        postToIsolated('SPOTIFY_WARP_APPLIED');
+      } else {
+        restoreAllMedia();
+      }
+    }
   });
 
-  // Notify isolated world so initial config syncs as early as possible.
-  try {
-    window.postMessage({ source: 'VEIL_MAIN', type: 'VEIL_MAIN_READY' }, window.location.origin);
-  } catch {
-    // Ignore bootstrap postMessage failures.
-  }
+  postToIsolated('VEIL_MAIN_READY');
 
+  // Layer 1: fetch spoofer returning synthetic 200 OK JSON so Spotify skips empty inventory.
   const nativeFetch = window.fetch.bind(window);
-  window.fetch = async function veilFetch(
+  window.fetch = function veilFetch(
     input: RequestInfo | URL,
     init?: RequestInit
   ): Promise<Response> {
-    if (!deepSkipEnabled) {
+    if (!activeBlockAndSkip || circuitBreakerTripped) {
       return nativeFetch(input, init);
     }
-
     try {
       const rawUrl =
         typeof input === 'string'
@@ -66,26 +225,25 @@
             ? input.href
             : input.url;
 
-      if (isAdEndpoint(rawUrl)) {
-        const res = await nativeFetch(input, init);
-        const contentType = res.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          reportDeepSkip('Neutralized Spotify ad JSON response');
-          return new Response(JSON.stringify({ ads: [], slots: [], items: [] }), {
+      if (isStrictAdEndpoint(rawUrl)) {
+        consecutiveErrors = 0;
+        postToIsolated('SPOTIFY_AD_BLOCKED', { url: rawUrl });
+        scheduleFreezeWatchdog();
+        return Promise.resolve(
+          new Response(JSON.stringify({}), {
             status: 200,
             statusText: 'OK',
-            headers: new Headers({ 'content-type': 'application/json' }),
-          });
-        }
-        return res;
+            headers: new Headers({ 'Content-Type': 'application/json' }),
+          })
+        );
       }
-    } catch {
-      // Strict fail-safe: fall through to native fetch so audio playback never stalls.
+    } catch (err) {
+      recordLayer1Error(err);
     }
-
     return nativeFetch(input, init);
   };
 
+  // Layer 1: XMLHttpRequest spoofer with matching 200 OK {} response.
   const nativeOpen = XMLHttpRequest.prototype.open;
   const nativeSend = XMLHttpRequest.prototype.send;
   const xhrMeta = new WeakMap<XMLHttpRequest, string>();
@@ -108,33 +266,32 @@
   XMLHttpRequest.prototype.send = function veilSend(
     body?: Document | XMLHttpRequestBodyInit | null
   ): void {
-    if (deepSkipEnabled) {
+    if (activeBlockAndSkip && !circuitBreakerTripped) {
       try {
         const targetUrl = xhrMeta.get(this) || '';
-        if (isAdEndpoint(targetUrl)) {
-          this.addEventListener(
-            'readystatechange',
-            () => {
-              if (this.readyState !== 4) return;
-              try {
-                Object.defineProperty(this, 'responseText', {
-                  configurable: true,
-                  get: () => '{"ads":[],"slots":[],"items":[]}',
-                });
-                Object.defineProperty(this, 'response', {
-                  configurable: true,
-                  get: () => '{"ads":[],"slots":[],"items":[]}',
-                });
-                reportDeepSkip('Neutralized Spotify ad XHR response');
-              } catch {
-                // Read-only descriptor on some builds; rely on Layer 1 tab mute.
-              }
-            },
-            { once: true }
-          );
+        if (isStrictAdEndpoint(targetUrl)) {
+          consecutiveErrors = 0;
+          postToIsolated('SPOTIFY_AD_BLOCKED', { url: targetUrl });
+          scheduleFreezeWatchdog();
+          const xhr = this;
+          window.setTimeout(() => {
+            try {
+              Object.defineProperty(xhr, 'readyState', { configurable: true, get: () => 4 });
+              Object.defineProperty(xhr, 'status', { configurable: true, get: () => 200 });
+              Object.defineProperty(xhr, 'statusText', { configurable: true, get: () => 'OK' });
+              Object.defineProperty(xhr, 'responseText', { configurable: true, get: () => '{}' });
+              Object.defineProperty(xhr, 'response', { configurable: true, get: () => '{}' });
+              xhr.dispatchEvent(new Event('readystatechange'));
+              xhr.dispatchEvent(new ProgressEvent('load'));
+              xhr.dispatchEvent(new ProgressEvent('loadend'));
+            } catch (err) {
+              recordLayer1Error(err);
+            }
+          }, 0);
+          return;
         }
-      } catch {
-        // Strict fail-safe fallback.
+      } catch (err) {
+        recordLayer1Error(err);
       }
     }
     return nativeSend.call(this, body ?? null);

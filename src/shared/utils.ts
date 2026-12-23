@@ -50,6 +50,25 @@ export function isDomainWhitelisted(hostname: string, whitelist: string[]): bool
   });
 }
 
+export function isDomainSnoozed(
+  hostname: string,
+  snoozedDomains: Record<string, number>,
+  now = Date.now()
+): number | null {
+  const normalized = normalizeDomain(hostname);
+  if (!normalized || !snoozedDomains) return null;
+  let maxUntil = 0;
+  for (const [domain, until] of Object.entries(snoozedDomains)) {
+    if (typeof until !== 'number' || until <= now) continue;
+    const rule = normalizeDomain(domain);
+    if (!rule) continue;
+    if (normalized === rule || normalized.endsWith(`.${rule}`)) {
+      if (until > maxUntil) maxUntil = until;
+    }
+  }
+  return maxUntil > now ? maxUntil : null;
+}
+
 export function parseTabUrl(url?: string): ParsedTabInfo {
   if (!url) {
     return { hostname: 'system', engine: 'system', restricted: true };
@@ -79,7 +98,9 @@ export function parseTabUrl(url?: string): ParsedTabInfo {
 
   if (
     RESTRICTED_HOSTS.has(rawHost) &&
-    (parsed.pathname.startsWith('/addons') || parsed.pathname.startsWith('/webstore') || parsed.pathname.startsWith('/detail'))
+    (parsed.pathname.startsWith('/addons') ||
+      parsed.pathname.startsWith('/webstore') ||
+      parsed.pathname.startsWith('/detail'))
   ) {
     return { hostname, engine: 'system', restricted: true };
   }
@@ -112,6 +133,20 @@ export function formatTimeSaved(ms: number): string {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   return `${hours}h ${minutes}m`;
+}
+
+export function formatCountdown(ms: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  const mm = String(Math.floor(totalSeconds / 60)).padStart(2, '0');
+  const ss = String(totalSeconds % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export function formatCompactNumber(n: number): string {
@@ -169,6 +204,10 @@ export function getEngineLabel(engine: EngineId | 'system'): string {
 export function isValidCssSelector(selector: string): boolean {
   const trimmed = selector.trim();
   if (!trimmed || trimmed.length > 320) return false;
+  if (typeof document === 'undefined' || !document.createDocumentFragment) {
+    // Service worker context has no DOM parser; perform basic safety check only.
+    return !/[{}]/.test(trimmed);
+  }
   try {
     document.createDocumentFragment().querySelector(trimmed);
     return true;

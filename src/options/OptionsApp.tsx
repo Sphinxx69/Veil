@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Activity,
   BarChart3,
+  Check,
+  Copy,
   Download,
   Globe,
   Plus,
   RotateCcw,
   Search,
   Settings2,
+  ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -16,11 +19,13 @@ import { HardwareSwitch } from '../components/HardwareSwitch';
 import { NoiseOverlay } from '../components/NoiseOverlay';
 import { RollingCounter } from '../components/RollingCounter';
 import { VeilMark } from '../components/VeilMark';
+import { safeSendMessage } from '../shared/safe-chrome';
 import {
   addCustomSelector,
   clearActivityLogs,
   exportSettingsJson,
   getSettings,
+  getStorageIntegrityInfo,
   getTelemetry,
   parseImportedSettingsJson,
   removeCustomSelector,
@@ -31,13 +36,17 @@ import {
   updateSettings,
 } from '../shared/storage';
 import {
+  DEFAULT_FAILSAFE_STATE,
   DEFAULT_SETTINGS,
   DEFAULT_TELEMETRY,
+  type DiagnosticsSnapshot,
   type EngineId,
+  type SpotifyMode,
   type VeilSettings,
   type VeilTelemetry,
 } from '../shared/types';
 import {
+  formatBytes,
   formatCompactNumber,
   formatShortDay,
   formatTimeSaved,
@@ -47,13 +56,15 @@ import {
   normalizeDomain,
 } from '../shared/utils';
 
-type SectionId = 'overview' | 'logs' | 'rules' | 'settings';
+type SectionId = 'overview' | 'logs' | 'rules' | 'settings' | 'diagnostics';
 type LogFilter = 'ALL' | 'WEB' | 'YOUTUBE' | 'SPOTIFY';
 type ChartMetric = 'count' | 'time';
 
 function parseInitialSection(): SectionId {
   const hash = window.location.hash.replace('#', '').toLowerCase();
-  if (hash === 'logs' || hash === 'rules' || hash === 'settings') return hash;
+  if (hash === 'logs' || hash === 'rules' || hash === 'settings' || hash === 'diagnostics') {
+    return hash;
+  }
   return 'overview';
 }
 
@@ -63,10 +74,44 @@ const ENGINE_BADGE_COLORS: Record<EngineId, string> = {
   spotify: '#7E8694',
 };
 
+const YT_TEST_SNIPPET = `// Run on youtube.com DevTools Console to test Back-to-Back Ad Warp state capture
+(() => {
+  const p = document.querySelector('#movie_player');
+  const v = p?.querySelector('video');
+  if (!p || !v) return console.log('Open a YouTube video first.');
+  const before = { muted: v.muted, volume: v.volume, rate: v.playbackRate };
+  console.log('Before:', before);
+  p.classList.add('ad-showing');
+  setTimeout(() => {
+    p.classList.remove('ad-showing');
+    setTimeout(() => {
+      p.classList.add('ad-showing');
+      setTimeout(() => {
+        p.classList.remove('ad-showing');
+        setTimeout(() => console.log('After back-to-back:', { muted: v.muted, volume: v.volume, rate: v.playbackRate }), 400);
+      }, 300);
+    }, 150);
+  }, 400);
+})();`;
+
+const SPOTIFY_TEST_SNIPPET = `// Run on open.spotify.com DevTools Console to test Layer 1 Fetch Spoofer (200 OK {})
+(async () => {
+  const res = await fetch('https://spclient.wg.spotify.com/ad-logic/state/config');
+  console.log('Status:', res.status, 'Body:', await res.text());
+})();`;
+
 export function OptionsApp() {
   const [section, setSection] = useState<SectionId>(parseInitialSection);
   const [settings, setSettings] = useState<VeilSettings>(DEFAULT_SETTINGS);
   const [telemetry, setTelemetry] = useState<VeilTelemetry>(DEFAULT_TELEMETRY);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot>({
+    serviceWorkerAlive: false,
+    ...DEFAULT_FAILSAFE_STATE,
+    mutedTabCount: 0,
+    snoozedDomains: {},
+    storageBytesUsed: 0,
+    storageValid: true,
+  });
 
   const [chartMetric, setChartMetric] = useState<ChartMetric>('count');
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
@@ -82,8 +127,24 @@ export function OptionsApp() {
   const [statusNotice, setStatusNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null
   );
+  const [importError, setImportError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadDiagnostics = useCallback(async () => {
+    const res = await safeSendMessage<DiagnosticsSnapshot>({ type: 'GET_DIAGNOSTICS' });
+    if (res?.ok && res.data) {
+      setDiagnostics(res.data);
+      return;
+    }
+    const integrity = await getStorageIntegrityInfo();
+    setDiagnostics((prev) => ({
+      ...prev,
+      storageBytesUsed: integrity.bytesUsed,
+      storageValid: integrity.valid,
+    }));
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -92,11 +153,13 @@ export function OptionsApp() {
       if (!mounted) return;
       setSettings(s);
       setTelemetry(t);
+      await loadDiagnostics();
     })();
 
     const unsubscribe = subscribeStorageChanges((changes) => {
       if (changes.settings) setSettings(changes.settings);
       if (changes.telemetry) setTelemetry(changes.telemetry);
+      void loadDiagnostics();
     });
 
     const onHashChange = () => setSection(parseInitialSection());
@@ -107,7 +170,13 @@ export function OptionsApp() {
       unsubscribe();
       window.removeEventListener('hashchange', onHashChange);
     };
-  }, []);
+  }, [loadDiagnostics]);
+
+  useEffect(() => {
+    if (section === 'diagnostics') {
+      void loadDiagnostics();
+    }
+  }, [loadDiagnostics, section]);
 
   useEffect(() => {
     if (!statusNotice) return;
@@ -133,13 +202,11 @@ export function OptionsApp() {
     });
   }, [telemetry.dailyStats]);
 
-  const chartMax = useMemo(() => {
-    const maxVal = Math.max(
-      1,
-      ...chartDays.map((d) => (chartMetric === 'count' ? d.count : d.timeSavedMs))
-    );
-    return maxVal;
-  }, [chartDays, chartMetric]);
+  const chartMax = useMemo(
+    () =>
+      Math.max(1, ...chartDays.map((d) => (chartMetric === 'count' ? d.count : d.timeSavedMs))),
+    [chartDays, chartMetric]
+  );
 
   const activeDay = useMemo(() => {
     if (hoveredDay) {
@@ -166,8 +233,7 @@ export function OptionsApp() {
   }, [logFilter, logQuery, telemetry.logs]);
 
   const customRuleEntries = useMemo(
-    () =>
-      Object.entries(settings.customSelectors).sort(([a], [b]) => a.localeCompare(b)),
+    () => Object.entries(settings.customSelectors).sort(([a], [b]) => a.localeCompare(b)),
     [settings.customSelectors]
   );
 
@@ -183,8 +249,7 @@ export function OptionsApp() {
       setWhitelistInput('');
       return;
     }
-    const updated = await toggleDomainWhitelist(domain);
-    setSettings(updated);
+    setSettings(await toggleDomainWhitelist(domain));
     setWhitelistInput('');
   };
 
@@ -200,8 +265,7 @@ export function OptionsApp() {
       setRuleError('Enter a valid CSS selector.');
       return;
     }
-    const updated = await addCustomSelector(domain, selector);
-    setSettings(updated);
+    setSettings(await addCustomSelector(domain, selector));
     setRuleSelectorInput('');
   };
 
@@ -214,21 +278,21 @@ export function OptionsApp() {
     anchor.download = `veil-config-${new Date().toISOString().slice(0, 10)}.json`;
     anchor.click();
     URL.revokeObjectURL(url);
+    setImportError(null);
     setStatusNotice({ kind: 'ok', text: 'Configuration exported as JSON.' });
   };
 
   const handleImportFile = async (file: File) => {
+    setImportError(null);
     try {
       const text = await file.text();
       const imported = parseImportedSettingsJson(text);
-      const saved = await saveSettings(imported);
-      setSettings(saved);
-      setStatusNotice({ kind: 'ok', text: 'Configuration imported and applied.' });
+      setSettings(await saveSettings(imported));
+      setStatusNotice({ kind: 'ok', text: 'Configuration validated, imported, and applied.' });
     } catch (err) {
-      setStatusNotice({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to import JSON file.',
-      });
+      const msg = err instanceof Error ? err.message : 'Failed to import JSON file.';
+      setImportError(msg);
+      setStatusNotice({ kind: 'err', text: msg });
     }
   };
 
@@ -238,13 +302,8 @@ export function OptionsApp() {
       window.setTimeout(() => setConfirmReset(false), 4000);
       return;
     }
-    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-      try {
-        await chrome.runtime.sendMessage({ type: 'RESET_TELEMETRY' });
-      } catch {
-        await resetTelemetry();
-      }
-    } else {
+    const res = await safeSendMessage({ type: 'RESET_TELEMETRY' });
+    if (!res?.ok) {
       await resetTelemetry();
     }
     setTelemetry(await getTelemetry());
@@ -252,11 +311,28 @@ export function OptionsApp() {
     setStatusNotice({ kind: 'ok', text: 'Telemetry counters and activity logs cleared.' });
   };
 
+  const handleResetBreaker = async () => {
+    await safeSendMessage({ type: 'RESET_SPOTIFY_BREAKER' });
+    await loadDiagnostics();
+    setStatusNotice({ kind: 'ok', text: 'Spotify circuit breaker reset.' });
+  };
+
+  const handleCopySnippet = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1800);
+    } catch {
+      setStatusNotice({ kind: 'err', text: 'Clipboard permission denied.' });
+    }
+  };
+
   const navItems: Array<{ id: SectionId; label: string; icon: typeof BarChart3 }> = [
     { id: 'overview', label: 'Overview', icon: BarChart3 },
     { id: 'logs', label: 'Live Activity Log', icon: Activity },
     { id: 'rules', label: 'Site Rules & Whitelist', icon: Globe },
     { id: 'settings', label: 'Engine Settings', icon: Settings2 },
+    { id: 'diagnostics', label: 'Diagnostics', icon: ShieldCheck },
   ];
 
   const totalEngine = Math.max(
@@ -270,15 +346,17 @@ export function OptionsApp() {
 
       <div className="relative z-10 mx-auto flex min-h-screen max-w-[1280px]">
         {/* Left Sidebar */}
-        <aside className="flex w-[248px] shrink-0 flex-col justify-between border-r border-hairline px-5 py-7">
+        <aside className="sticky top-0 flex h-screen w-[248px] shrink-0 flex-col justify-between border-r border-hairline px-5 py-7">
           <div>
             <div className="flex items-center justify-between">
               <VeilMark
                 size="md"
-                statusColor={settings.globalEnabled ? '#10B981' : '#64748B'}
+                statusColor={
+                  settings.safeMode ? '#F59E0B' : settings.globalEnabled ? '#10B981' : '#64748B'
+                }
               />
               <span className="rounded border border-hairline bg-surface px-1.5 py-[2px] font-mono text-[9px] tracking-[0.08em] text-ink-muted">
-                MV3
+                v2.0
               </span>
             </div>
 
@@ -324,11 +402,16 @@ export function OptionsApp() {
                   MASTER STATE
                 </div>
                 <div className="mt-0.5 text-[12px] font-medium text-ink-primary">
-                  {settings.globalEnabled ? 'Stealth Armed' : 'Global Standby'}
+                  {settings.safeMode
+                    ? 'Safe Mode Armed'
+                    : settings.globalEnabled
+                      ? 'Stealth Armed'
+                      : 'Global Standby'}
                 </div>
               </div>
               <HardwareSwitch
                 checked={settings.globalEnabled}
+                accent={settings.safeMode ? 'amber' : 'emerald'}
                 ariaLabel="Toggle global stealth mode"
                 onChange={(next) => void updateSettings({ globalEnabled: next })}
               />
@@ -337,7 +420,7 @@ export function OptionsApp() {
         </aside>
 
         {/* Main Content */}
-        <main className="min-w-0 flex-1 px-10 py-8">
+        <main className="min-w-0 flex-1 px-8 py-8 lg:px-10">
           {section === 'overview' && (
             <motion.div
               key="overview"
@@ -356,11 +439,10 @@ export function OptionsApp() {
                   </p>
                 </div>
                 <span className="font-mono text-[11px] tracking-[0.06em] text-ink-muted">
-                  ZERO NETWORK BLOCKING
+                  FAIL-SAFE ARCHITECTURE
                 </span>
               </header>
 
-              {/* Stat Cards */}
               <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
                 {[
                   {
@@ -396,7 +478,6 @@ export function OptionsApp() {
                 ))}
               </div>
 
-              {/* 7-Day Activity Chart + Engine Share */}
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
                 <section className="veil-card rounded-xl p-5 lg:col-span-2">
                   <div className="flex items-center justify-between">
@@ -477,14 +558,7 @@ export function OptionsApp() {
                             className="cursor-pointer"
                           >
                             <rect x={idx * slotW} y="0" width={slotW} height="184" fill="transparent" />
-                            <rect
-                              x={x}
-                              y={y}
-                              width={barW}
-                              height={height}
-                              rx="4"
-                              fill={barFill}
-                            />
+                            <rect x={x} y={y} width={barW} height={height} rx="4" fill={barFill} />
                             <text
                               x={x + barW / 2}
                               y={Math.max(12, y - 7)}
@@ -527,16 +601,8 @@ export function OptionsApp() {
                       {(
                         [
                           { id: 'web', label: 'Web Ghoster', count: telemetry.byEngine.web },
-                          {
-                            id: 'youtube',
-                            label: 'YouTube Warp',
-                            count: telemetry.byEngine.youtube,
-                          },
-                          {
-                            id: 'spotify',
-                            label: 'Spotify Guard',
-                            count: telemetry.byEngine.spotify,
-                          },
+                          { id: 'youtube', label: 'YouTube Warp', count: telemetry.byEngine.youtube },
+                          { id: 'spotify', label: 'Spotify Guard', count: telemetry.byEngine.spotify },
                         ] as const
                       ).map((row) => {
                         const pct = Math.round((row.count / totalEngine) * 100);
@@ -564,7 +630,7 @@ export function OptionsApp() {
                   </div>
 
                   <div className="veil-well mt-6 rounded-lg p-3 font-mono text-[10px] leading-relaxed text-ink-secondary">
-                    Off-screen ghosting keeps offsetHeight positive and DOM nodes intact so anti-adblock checks pass silently.
+                    Anti-blank-page guards, circuit breakers, and live reversible ghosting keep playback and page layout intact.
                   </div>
                 </section>
               </div>
@@ -585,7 +651,7 @@ export function OptionsApp() {
                     Live Activity Log
                   </h1>
                   <p className="mt-1 text-[13px] text-ink-secondary">
-                    Chronological event stream capped at the latest 250 operations.
+                    Chronological event stream capped at the latest 200 operations.
                   </p>
                 </div>
                 <button
@@ -598,7 +664,7 @@ export function OptionsApp() {
                 </button>
               </header>
 
-              <div className="flex items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="veil-well inline-flex rounded-lg p-0.5">
                   {(['ALL', 'WEB', 'YOUTUBE', 'SPOTIFY'] as LogFilter[]).map((f) => (
                     <button
@@ -632,7 +698,7 @@ export function OptionsApp() {
               </div>
 
               <div className="veil-card overflow-hidden rounded-xl">
-                <div className="grid grid-cols-[84px_170px_145px_1fr_76px] border-b border-hairline bg-well px-4 py-2.5 font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                <div className="grid grid-cols-[80px_150px_170px_1fr_72px] border-b border-hairline bg-well px-4 py-2.5 font-mono text-[10px] tracking-[0.08em] text-ink-muted">
                   <span>TIME</span>
                   <span>DOMAIN</span>
                   <span>ACTION</span>
@@ -649,7 +715,7 @@ export function OptionsApp() {
                     filteredLogs.map((entry) => (
                       <div
                         key={entry.id}
-                        className="grid grid-cols-[84px_170px_145px_1fr_76px] items-center px-4 py-2.5 font-mono text-[11px] hover:bg-white/[0.015]"
+                        className="grid grid-cols-[80px_150px_170px_1fr_72px] items-center px-4 py-2.5 font-mono text-[11px] hover:bg-white/[0.015]"
                       >
                         <span className="text-ink-muted tabular-nums">
                           {formatTimestamp(entry.timestamp)}
@@ -691,7 +757,6 @@ export function OptionsApp() {
               </header>
 
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-                {/* Whitelist */}
                 <section className="veil-card flex flex-col rounded-xl p-5">
                   <h2 className="text-[14px] font-medium text-ink-primary">Whitelisted Domains</h2>
                   <p className="mt-0.5 text-[12px] text-ink-secondary">
@@ -745,7 +810,6 @@ export function OptionsApp() {
                   </div>
                 </section>
 
-                {/* Custom Selectors */}
                 <section className="veil-card flex flex-col rounded-xl p-5">
                   <h2 className="text-[14px] font-medium text-ink-primary">
                     Custom Ghost Selectors
@@ -840,7 +904,7 @@ export function OptionsApp() {
                   Engine Settings
                 </h1>
                 <p className="mt-1 text-[13px] text-ink-secondary">
-                  Fine-tune runtime behavior, experimental hooks, and configuration backups.
+                  Configure fail-safe guards, Spotify blocking mode, and local backups.
                 </p>
               </header>
 
@@ -856,42 +920,117 @@ export function OptionsApp() {
                 </div>
               )}
 
+              {/* Master Safe Mode */}
+              <section className="veil-card rounded-xl border-veil-amber/25 p-5">
+                <div className="flex items-center justify-between gap-6">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-semibold text-ink-primary">Safe Mode</span>
+                      <span className="rounded border border-veil-amber/35 bg-veil-amber/10 px-1.5 py-[1px] font-mono text-[9px] tracking-[0.08em] text-veil-amber">
+                        COMPATIBILITY
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[12px] text-ink-secondary">
+                      Disables fetch spoofing, DNR rules, parent wrapper collapsing, and YouTube seeking. Uses passive tab mute and basic off-screen ghosting only.
+                    </p>
+                  </div>
+                  <HardwareSwitch
+                    checked={settings.safeMode}
+                    size="md"
+                    accent="amber"
+                    ariaLabel="Toggle Safe Mode"
+                    onChange={(next) => void updateSettings({ safeMode: next })}
+                  />
+                </div>
+              </section>
+
+              {/* Spotify Mode Selector */}
+              <section className="veil-card rounded-xl p-5">
+                <div className="text-[13.5px] font-medium text-ink-primary">Spotify Web Mode</div>
+                <p className="mt-0.5 text-[12px] text-ink-secondary">
+                  Choose between active 3-layer ad blocking with circuit breaker or passive tab muting.
+                </p>
+                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        id: 'block_and_skip',
+                        title: 'Block & Skip (Default)',
+                        desc: 'DNR tracker rules + 200 OK fetch spoofer + 16x fallback warp + auto tab mute.',
+                      },
+                      {
+                        id: 'stealth_mute_only',
+                        title: 'Stealth Mute Only',
+                        desc: 'Disables DNR and fetch spoofing. Uses passive multi-locale tab mute and CSS ghosting.',
+                      },
+                    ] as Array<{ id: SpotifyMode; title: string; desc: string }>
+                  ).map((opt) => {
+                    const active = settings.spotifyMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => void updateSettings({ spotifyMode: opt.id })}
+                        className={`rounded-lg border p-3.5 text-left transition-colors ${
+                          active
+                            ? 'border-veil-emerald/50 bg-veil-emerald/[0.06]'
+                            : 'border-hairline bg-well hover:border-hairline-strong'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12.5px] font-medium text-ink-primary">
+                            {opt.title}
+                          </span>
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              active ? 'bg-veil-emerald' : 'bg-ink-muted/40'
+                            }`}
+                          />
+                        </div>
+                        <p className="mt-1.5 text-[11px] leading-relaxed text-ink-secondary">
+                          {opt.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
               <section className="veil-card divide-y divide-white/[0.05] rounded-xl">
                 {[
                   {
                     title: 'Web Stealth Ghoster',
-                    desc: 'Post-load off-screen displacement for standard websites with bait immunity.',
+                    desc: 'Post-load off-screen displacement for standard websites with anti-blank-page guard.',
                     checked: settings.webStealthEnabled,
                     onChange: (next: boolean) => void updateSettings({ webStealthEnabled: next }),
                   },
                   {
+                    title: 'Parent Ad-Wrapper Collapse',
+                    desc: 'Checks up to 2 empty ancestor containers after ghosting an ad unit.',
+                    checked: settings.collapseWrappers,
+                    onChange: (next: boolean) => void updateSettings({ collapseWrappers: next }),
+                  },
+                  {
                     title: 'YouTube Ad Warp',
-                    desc: 'Mutes active video ads, applies 16x warp, and triggers skip controls cleanly.',
+                    desc: 'Mutes active video ads, applies 16x warp cascade, and clicks skip controls.',
                     checked: settings.youtubeWarpEnabled,
                     onChange: (next: boolean) => void updateSettings({ youtubeWarpEnabled: next }),
                   },
                   {
-                    title: 'YouTube Warp Overlay Badge',
+                    title: 'YouTube Shorts Auto-Skip',
+                    desc: 'Detects promoted Shorts reels and advances cleanly with a 1.5s cooldown.',
+                    checked: settings.ytShortsSkip,
+                    onChange: (next: boolean) => void updateSettings({ ytShortsSkip: next }),
+                  },
+                  {
+                    title: 'YouTube Warp Overlay Pill',
                     desc: 'Shows a subtle top-right player pill while an ad break is being warped.',
                     checked: settings.youtubeWarpBadge,
                     onChange: (next: boolean) => void updateSettings({ youtubeWarpBadge: next }),
                   },
                   {
-                    title: 'Spotify Audio Guard',
-                    desc: 'Mutes the browser tab during Spotify Web audio ads while respecting manual mute.',
-                    checked: settings.spotifyGuardEnabled,
-                    onChange: (next: boolean) => void updateSettings({ spotifyGuardEnabled: next }),
-                  },
-                  {
-                    title: 'Spotify Experimental Deep Skip',
-                    desc: 'Layer 3 MAIN-world payload neutralizer. Falls back immediately to tab mute on error.',
-                    checked: settings.spotifyDeepSkip,
-                    accent: 'amber' as const,
-                    onChange: (next: boolean) => void updateSettings({ spotifyDeepSkip: next }),
-                  },
-                  {
-                    title: 'Unlock Scroll Traps',
-                    desc: 'Restores page overflow only when a confirmed anti-adblock modal has been ghosted.',
+                    title: 'Anti-Modal Scroll Unlock',
+                    desc: 'Ghosts adblock-wall overlays, clears forced blur, and restores page overflow.',
                     checked: settings.unlockScrollTraps,
                     onChange: (next: boolean) => void updateSettings({ unlockScrollTraps: next }),
                   },
@@ -902,15 +1041,14 @@ export function OptionsApp() {
                     onChange: (next: boolean) => void updateSettings({ showBadgeCount: next }),
                   },
                 ].map((row) => (
-                  <div key={row.title} className="flex items-center justify-between gap-6 px-5 py-4">
+                  <div key={row.title} className="flex items-center justify-between gap-6 px-5 py-3.5">
                     <div>
-                      <div className="text-[13.5px] font-medium text-ink-primary">{row.title}</div>
-                      <div className="mt-0.5 text-[12px] text-ink-secondary">{row.desc}</div>
+                      <div className="text-[13px] font-medium text-ink-primary">{row.title}</div>
+                      <div className="mt-0.5 text-[11.5px] text-ink-secondary">{row.desc}</div>
                     </div>
                     <HardwareSwitch
                       checked={row.checked}
                       size="md"
-                      accent={row.accent ?? 'emerald'}
                       ariaLabel={`Toggle ${row.title}`}
                       onChange={row.onChange}
                     />
@@ -923,14 +1061,20 @@ export function OptionsApp() {
                   Backup & Telemetry Maintenance
                 </h2>
                 <p className="mt-0.5 text-[12px] text-ink-secondary">
-                  Export or restore your whitelist, custom selectors, and engine toggles.
+                  Export or restore validated configuration files and reset local telemetry.
                 </p>
 
-                <div className="mt-4 flex flex-wrap items-center gap-3">
+                {importError && (
+                  <div className="mt-3 rounded-md border border-veil-amber/40 bg-veil-amber/10 px-3 py-2 font-mono text-[11px] text-veil-amber">
+                    Import failed: {importError}
+                  </div>
+                )}
+
+                <div className="mt-4 flex items-center gap-2.5">
                   <button
                     type="button"
                     onClick={handleExport}
-                    className="inline-flex h-9 items-center gap-2 rounded-md border border-hairline-strong bg-surface px-4 font-mono text-[11px] text-ink-primary transition-colors hover:bg-[#171A21]"
+                    className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-md border border-hairline-strong bg-surface px-3.5 font-mono text-[11px] text-ink-primary transition-colors hover:bg-[#171A21]"
                   >
                     <Download className="h-3.5 w-3.5 text-veil-emerald" strokeWidth={1.5} />
                     EXPORT JSON
@@ -939,7 +1083,7 @@ export function OptionsApp() {
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex h-9 items-center gap-2 rounded-md border border-hairline bg-surface px-4 font-mono text-[11px] text-ink-primary transition-colors hover:border-hairline-strong hover:bg-[#171A21]"
+                    className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-md border border-hairline bg-surface px-3.5 font-mono text-[11px] text-ink-primary transition-colors hover:border-hairline-strong hover:bg-[#171A21]"
                   >
                     <Upload className="h-3.5 w-3.5 text-ink-secondary" strokeWidth={1.5} />
                     IMPORT JSON
@@ -962,7 +1106,7 @@ export function OptionsApp() {
                   <button
                     type="button"
                     onClick={() => void handleResetTelemetry()}
-                    className={`ml-auto inline-flex h-9 items-center gap-2 rounded-md border px-4 font-mono text-[11px] transition-colors ${
+                    className={`ml-auto inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-md border px-3.5 font-mono text-[11px] transition-colors ${
                       confirmReset
                         ? 'border-veil-amber/60 bg-veil-amber/15 text-veil-amber'
                         : 'border-hairline bg-well text-ink-secondary hover:border-hairline-strong hover:text-ink-primary'
@@ -971,6 +1115,220 @@ export function OptionsApp() {
                     <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
                     {confirmReset ? 'CONFIRM RESET' : 'RESET TELEMETRY'}
                   </button>
+                </div>
+              </section>
+            </motion.div>
+          )}
+
+          {section === 'diagnostics' && (
+            <motion.div
+              key="diagnostics"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18 }}
+              className="flex flex-col gap-6"
+            >
+              <header className="flex items-end justify-between border-b border-hairline pb-5">
+                <div>
+                  <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-ink-primary">
+                    Diagnostics
+                  </h1>
+                  <p className="mt-1 text-[13px] text-ink-secondary">
+                    Live fail-safe telemetry, DNR ruleset status, and console verification snippets.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadDiagnostics()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-hairline bg-surface px-3 font-mono text-[10px] tracking-[0.06em] text-ink-secondary hover:border-hairline-strong hover:text-ink-primary"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  REFRESH
+                </button>
+              </header>
+
+              {statusNotice && (
+                <div
+                  className={`rounded-lg border px-4 py-2.5 font-mono text-[11px] ${
+                    statusNotice.kind === 'ok'
+                      ? 'border-veil-emerald/35 bg-veil-emerald/10 text-veil-emerald'
+                      : 'border-veil-amber/35 bg-veil-amber/10 text-veil-amber'
+                  }`}
+                >
+                  {statusNotice.text}
+                </div>
+              )}
+
+              {/* Engine Health & Fail-Safe Matrix */}
+              <section className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                <div className="veil-card rounded-xl p-4">
+                  <div className="font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                    SERVICE WORKER
+                  </div>
+                  <div
+                    className={`mt-2 font-mono text-[14px] font-semibold ${
+                      diagnostics.serviceWorkerAlive ? 'text-veil-emerald' : 'text-ink-secondary'
+                    }`}
+                  >
+                    {diagnostics.serviceWorkerAlive ? 'HEALTHY' : 'PREVIEW / SLEEP'}
+                  </div>
+                  <div className="mt-1 font-mono text-[10px] text-ink-secondary">
+                    Muted tabs tracked: {diagnostics.mutedTabCount}
+                  </div>
+                </div>
+
+                <div className="veil-card rounded-xl p-4">
+                  <div className="font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                    DNR: SPOTIFY_AD_RULES
+                  </div>
+                  <div
+                    className={`mt-2 font-mono text-[14px] font-semibold ${
+                      diagnostics.dnrSpotifyActive ? 'text-veil-emerald' : 'text-ink-secondary'
+                    }`}
+                  >
+                    {diagnostics.dnrSpotifyActive ? 'ACTIVE' : 'INACTIVE'}
+                  </div>
+                  <div className="mt-1 font-mono text-[10px] text-ink-secondary">
+                    Static ruleset managed dynamically
+                  </div>
+                </div>
+
+                <div className="veil-card rounded-xl p-4">
+                  <div className="font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                    YOUTUBE SEEK MODE
+                  </div>
+                  <div
+                    className={`mt-2 font-mono text-[14px] font-semibold ${
+                      diagnostics.youtubeSeekDegraded || settings.safeMode
+                        ? 'text-veil-amber'
+                        : 'text-veil-emerald'
+                    }`}
+                  >
+                    {diagnostics.youtubeSeekDegraded
+                      ? 'DOWNGRADED TO SPEED-ONLY'
+                      : settings.safeMode
+                        ? 'SAFE MODE (NO SEEK)'
+                        : 'ACTIVE'}
+                  </div>
+                  <div className="mt-1 font-mono text-[10px] text-ink-secondary">
+                    Seek stalls recorded: {diagnostics.youtubeSeekStallCount}
+                  </div>
+                </div>
+
+                <div className="veil-card rounded-xl p-4">
+                  <div className="flex items-center justify-between">
+                    <div className="font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                      SPOTIFY CIRCUIT BREAKER
+                    </div>
+                    {diagnostics.spotifyCircuitBreakerTripped && (
+                      <button
+                        type="button"
+                        onClick={() => void handleResetBreaker()}
+                        className="rounded border border-veil-amber/40 bg-veil-amber/10 px-2 py-0.5 font-mono text-[9px] text-veil-amber hover:bg-veil-amber/20"
+                      >
+                        Reset Breaker
+                      </button>
+                    )}
+                  </div>
+                  <div
+                    className={`mt-2 font-mono text-[14px] font-semibold ${
+                      diagnostics.spotifyCircuitBreakerTripped
+                        ? 'text-veil-amber'
+                        : 'text-veil-emerald'
+                    }`}
+                  >
+                    {diagnostics.spotifyCircuitBreakerTripped ? 'TRIPPED' : 'NOMINAL'}
+                  </div>
+                  <div className="mt-1 truncate font-mono text-[10px] text-ink-secondary">
+                    {diagnostics.spotifyBreakerReason || 'Layer 1 & 2 armed normally'}
+                  </div>
+                </div>
+
+                <div className="veil-card rounded-xl p-4">
+                  <div className="font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                    WEB CPU THROTTLE
+                  </div>
+                  <div
+                    className={`mt-2 font-mono text-[14px] font-semibold ${
+                      diagnostics.webCpuBackoffActive ? 'text-veil-amber' : 'text-veil-emerald'
+                    }`}
+                  >
+                    {diagnostics.webCpuBackoffActive ? 'BACKOFF' : `${diagnostics.webCpuThrottleMs}ms`}
+                  </div>
+                  <div className="mt-1 font-mono text-[10px] text-ink-secondary">
+                    Current interval: {diagnostics.webCpuThrottleMs}ms
+                  </div>
+                </div>
+
+                <div className="veil-card rounded-xl p-4">
+                  <div className="font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                    STORAGE INTEGRITY
+                  </div>
+                  <div
+                    className={`mt-2 font-mono text-[14px] font-semibold ${
+                      diagnostics.storageValid ? 'text-veil-emerald' : 'text-veil-amber'
+                    }`}
+                  >
+                    {diagnostics.storageValid ? 'VALID' : 'REPAIRED'}
+                  </div>
+                  <div className="mt-1 font-mono text-[10px] text-ink-secondary tabular-nums">
+                    Used: {formatBytes(diagnostics.storageBytesUsed)}
+                  </div>
+                </div>
+              </section>
+
+              {/* Quick Verification Toolkit */}
+              <section className="flex flex-col gap-4">
+                <div>
+                  <h2 className="text-[14px] font-medium text-ink-primary">
+                    Quick Verification Toolkit
+                  </h2>
+                  <p className="mt-0.5 text-[12px] text-ink-secondary">
+                    Copy-paste DevTools console snippets to verify safeguard behavior live.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {[
+                    {
+                      id: 'yt-test',
+                      title: 'YouTube Back-to-Back Ad Warp Test',
+                      code: YT_TEST_SNIPPET,
+                    },
+                    {
+                      id: 'sp-test',
+                      title: 'Spotify Layer-1 Fetch Spoofer Test',
+                      code: SPOTIFY_TEST_SNIPPET,
+                    },
+                  ].map((snippet) => (
+                    <div key={snippet.id} className="veil-card flex flex-col rounded-xl p-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-medium text-ink-primary">
+                          {snippet.title}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySnippet(snippet.id, snippet.code)}
+                          className="inline-flex h-7 items-center gap-1.5 rounded border border-hairline bg-well px-2.5 font-mono text-[10px] text-ink-secondary hover:border-hairline-strong hover:text-ink-primary"
+                        >
+                          {copiedId === snippet.id ? (
+                            <>
+                              <Check className="h-3 w-3 text-veil-emerald" strokeWidth={1.5} />
+                              <span className="text-veil-emerald">COPIED</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" strokeWidth={1.5} />
+                              <span>COPY</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="veil-well veil-scroll mt-3 overflow-x-auto rounded-lg p-3 font-mono text-[10.5px] leading-relaxed text-ink-secondary">
+                        <code>{snippet.code}</code>
+                      </pre>
+                    </div>
+                  ))}
                 </div>
               </section>
             </motion.div>

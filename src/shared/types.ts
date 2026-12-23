@@ -1,25 +1,39 @@
 export type EngineId = 'web' | 'youtube' | 'spotify';
 
+export type SpotifyMode = 'block_and_skip' | 'stealth_mute_only';
+
 export type ActionType =
   | 'WEB_GHOST'
+  | 'WEB_CPU_BACKOFF'
   | 'YT_WARP'
   | 'YT_STATIC_GHOST'
+  | 'YT_SEEK_STALL'
+  | 'YT_WATCHDOG_RESET'
+  | 'YT_SHORTS_SKIP'
+  | 'YT_WALL_BYPASS'
   | 'SPOTIFY_MUTE'
+  | 'SPOTIFY_AD_BLOCKED'
+  | 'SPOTIFY_WARP'
+  | 'SPOTIFY_CIRCUIT_BREAKER'
   | 'SPOTIFY_DEEP_SKIP'
   | 'SCROLL_UNLOCK'
   | 'CUSTOM_PICKER';
 
-export type TabStatus = 'STEALTH' | 'WARPING' | 'MUTING' | 'PAUSED' | 'SYSTEM';
+export type TabStatus = 'STEALTH' | 'WARPING' | 'MUTING' | 'PAUSED' | 'SNOOZED' | 'SYSTEM';
 
 export interface VeilSettings {
   globalEnabled: boolean;
+  safeMode: boolean;
   webStealthEnabled: boolean;
+  collapseWrappers: boolean;
   youtubeWarpEnabled: boolean;
-  spotifyGuardEnabled: boolean;
   youtubeWarpBadge: boolean;
-  spotifyDeepSkip: boolean;
+  ytShortsSkip: boolean;
+  spotifyGuardEnabled: boolean;
+  spotifyMode: SpotifyMode;
   unlockScrollTraps: boolean;
   showBadgeCount: boolean;
+  snoozedDomains: Record<string, number>;
   whitelistedDomains: string[];
   customSelectors: Record<string, string[]>;
 }
@@ -58,6 +72,32 @@ export interface VeilTelemetry {
   logs: ActivityLogEntry[];
 }
 
+export interface FailSafeState {
+  dnrSpotifyActive: boolean;
+  youtubeSeekDegraded: boolean;
+  youtubeSeekStallCount: number;
+  spotifyCircuitBreakerTripped: boolean;
+  spotifyBreakerReason: string | null;
+  webCpuThrottleMs: number;
+  webCpuBackoffActive: boolean;
+  updatedAt: number;
+}
+
+export interface DiagnosticsSnapshot {
+  serviceWorkerAlive: boolean;
+  dnrSpotifyActive: boolean;
+  youtubeSeekDegraded: boolean;
+  youtubeSeekStallCount: number;
+  spotifyCircuitBreakerTripped: boolean;
+  spotifyBreakerReason: string | null;
+  webCpuThrottleMs: number;
+  webCpuBackoffActive: boolean;
+  mutedTabCount: number;
+  snoozedDomains: Record<string, number>;
+  storageBytesUsed: number;
+  storageValid: boolean;
+}
+
 export interface TabRuntimeState {
   tabId: number;
   domain: string;
@@ -70,20 +110,28 @@ export interface TabRuntimeState {
 
 export interface VeilExportPayload {
   schema: 'veil-config';
-  version: 1;
+  version: 2;
   exportedAt: number;
   settings: VeilSettings;
 }
 
+export const MAX_ACTIVITY_LOGS = 200;
+export const DEFAULT_SNOOZE_MS = 5 * 60 * 1000;
+export const DNR_SPOTIFY_RULESET_ID = 'spotify_ad_rules';
+
 export const DEFAULT_SETTINGS: VeilSettings = {
   globalEnabled: true,
+  safeMode: false,
   webStealthEnabled: true,
+  collapseWrappers: true,
   youtubeWarpEnabled: true,
-  spotifyGuardEnabled: true,
   youtubeWarpBadge: true,
-  spotifyDeepSkip: false,
+  ytShortsSkip: true,
+  spotifyGuardEnabled: true,
+  spotifyMode: 'block_and_skip',
   unlockScrollTraps: false,
   showBadgeCount: true,
+  snoozedDomains: {},
   whitelistedDomains: [],
   customSelectors: {},
 };
@@ -98,6 +146,17 @@ export const DEFAULT_TELEMETRY: VeilTelemetry = {
   },
   dailyStats: {},
   logs: [],
+};
+
+export const DEFAULT_FAILSAFE_STATE: FailSafeState = {
+  dnrSpotifyActive: true,
+  youtubeSeekDegraded: false,
+  youtubeSeekStallCount: 0,
+  spotifyCircuitBreakerTripped: false,
+  spotifyBreakerReason: null,
+  webCpuThrottleMs: 150,
+  webCpuBackoffActive: false,
+  updatedAt: 0,
 };
 
 export const STORAGE_KEYS = {
@@ -134,6 +193,25 @@ export type RuntimeMessage =
       type: 'START_ELEMENT_PICKER';
     }
   | {
+      type: 'RESTORE_PAGE';
+    }
+  | {
+      type: 'SNOOZE_DOMAIN';
+      domain: string;
+      durationMs?: number;
+    }
+  | {
+      type: 'CANCEL_SNOOZE';
+      domain: string;
+    }
+  | {
+      type: 'SNOOZE_EXPIRED';
+      domain: string;
+    }
+  | {
+      type: 'BREAKER_RESET';
+    }
+  | {
       type: 'ADD_CUSTOM_SELECTOR';
       domain: string;
       selector: string;
@@ -142,6 +220,20 @@ export type RuntimeMessage =
       type: 'REMOVE_CUSTOM_SELECTOR';
       domain: string;
       selector: string;
+    }
+  | {
+      type: 'CLEAR_DOMAIN_SELECTORS';
+      domain: string;
+    }
+  | {
+      type: 'REPORT_FAILSAFE_STATUS';
+      patch: Partial<FailSafeState>;
+    }
+  | {
+      type: 'RESET_SPOTIFY_BREAKER';
+    }
+  | {
+      type: 'GET_DIAGNOSTICS';
     }
   | {
       type: 'RESET_TELEMETRY';

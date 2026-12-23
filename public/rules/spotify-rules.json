@@ -1,0 +1,62 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||adeventtracker.spotify.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "media", "other", "ping", "script"]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||audio-ak-spotify-com.akamaized.net/ad/*",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["media", "xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 3,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||heads-fa.spotify.com/ad/*",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["media", "xmlhttprequest", "other"]
+    }
+  },
+  {
+    "id": 4,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||doubleclick.net^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "sub_frame", "script", "image", "other", "ping"]
+    }
+  },
+  {
+    "id": 5,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||googlesyndication.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "sub_frame", "script", "image", "other", "ping"]
+    }
+  },
+  {
+    "id": 6,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "||googleadservices.com^",
+      "initiatorDomains": ["open.spotify.com"],
+      "resourceTypes": ["xmlhttprequest", "sub_frame", "script", "image", "other", "ping"]
+    }
+  }
+]

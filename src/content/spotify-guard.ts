@@ -1,6 +1,13 @@
+import {
+  isContextInvalidated,
+  registerTeardown,
+  safeAddRuntimeMessageListener,
+  safeAddStorageListener,
+  safeSendMessage,
+} from '../shared/safe-chrome';
 import { getSettings } from '../shared/storage';
 import { STORAGE_KEYS, type RuntimeMessage, type VeilSettings } from '../shared/types';
-import { isDomainWhitelisted, normalizeDomain } from '../shared/utils';
+import { isDomainSnoozed, isDomainWhitelisted, normalizeDomain } from '../shared/utils';
 
 const STYLE_ID = 'veil-spotify-styles';
 const COUNTED_ATTR = 'data-veil-sp-counted';
@@ -8,15 +15,16 @@ const COUNTED_ATTR = 'data-veil-sp-counted';
 const SPOTIFY_AD_TITLE_PATTERNS = [
   /\badvertisement\b/i,
   /^spotify\s*[–-]\s*advertisement/i,
+  /\bреклама\b/i,
   /\bwerbung\b/i,
   /\bpublicité\b/i,
+  /\banuncio\b/i,
   /\bpublicidad\b/i,
   /\bpubblicità\b/i,
   /\banúncio\b/i,
   /\badvertentie\b/i,
   /\b广告\b/,
   /\b広告\b/,
-  /\bреклама\b/i,
 ];
 
 const VISUAL_AD_SELECTORS = [
@@ -25,9 +33,10 @@ const VISUAL_AD_SELECTORS = [
   '[data-testid="billboard-ad"]',
   '[data-testid="sponsor-ad"]',
   '[data-testid="sponsored-section"]',
-  'a[href*="/premium"]',
   'button[aria-label="Upgrade to Premium"]',
   'button[aria-label="Explore Premium"]',
+  '[data-testid="upgrade-button"]',
+  '[data-testid="top-bar-upgrade-button"]',
 ];
 
 const hostname = normalizeDomain(window.location.hostname) || 'open.spotify.com';
@@ -38,47 +47,44 @@ let checkTimer: number | null = null;
 let pollInterval: number | null = null;
 
 function isEngineActive(): boolean {
-  if (!settings) return false;
+  if (!settings || isContextInvalidated()) return false;
   if (!settings.globalEnabled || !settings.spotifyGuardEnabled) return false;
   if (isDomainWhitelisted(hostname, settings.whitelistedDomains)) return false;
+  if (isDomainSnoozed(hostname, settings.snoozedDomains)) return false;
   return true;
 }
 
-function sendMessageSafe(message: RuntimeMessage): void {
+function isBlockAndSkipActive(): boolean {
+  return Boolean(
+    isEngineActive() &&
+      settings &&
+      !settings.safeMode &&
+      settings.spotifyMode === 'block_and_skip'
+  );
+}
+
+function postToMain(type: string, extra?: Record<string, unknown>): void {
   try {
-    void chrome.runtime.sendMessage(message).catch(() => {});
+    window.postMessage(
+      { source: 'VEIL_ISOLATED', type, ...extra },
+      window.location.origin
+    );
   } catch {
-    // Ignore extension reload errors.
+    // Ignore postMessage failures.
   }
 }
 
-function syncDeepSkipToMain(): void {
-  const enabled = Boolean(isEngineActive() && settings?.spotifyDeepSkip);
-  window.postMessage(
-    {
-      source: 'VEIL_ISOLATED',
-      type: 'VEIL_DEEP_SKIP_CONFIG',
-      enabled,
-    },
-    window.location.origin
-  );
+function syncConfigToMain(): void {
+  postToMain('VEIL_SPOTIFY_CONFIG', { enabled: isBlockAndSkipActive() });
 }
 
 function ensureVisualStyles(): void {
   if (document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ID;
-  // React-safe off-screen CSS ghosting: never remove Spotify DOM nodes to avoid reconciliation crashes.
+  // React-safe off-screen CSS ghosting: never remove Spotify DOM nodes.
   style.textContent = `
-[data-testid="ad-slot-container"],
-[data-testid="hpto-slot"],
-[data-testid="billboard-ad"],
-[data-testid="sponsor-ad"],
-[data-testid="sponsored-section"],
-button[aria-label="Upgrade to Premium"],
-button[aria-label="Explore Premium"],
-[data-testid="upgrade-button"],
-[data-testid="top-bar-upgrade-button"] {
+${VISUAL_AD_SELECTORS.join(',\n')} {
   position: fixed !important;
   left: -99999px !important;
   top: -99999px !important;
@@ -101,7 +107,7 @@ function removeVisualStyles(): void {
 function detectAudioAd(): { active: boolean; reason: string } {
   const title = document.title || '';
   if (SPOTIFY_AD_TITLE_PATTERNS.some((pattern) => pattern.test(title))) {
-    return { active: true, reason: 'Detected ad title signal' };
+    return { active: true, reason: 'Detected localized ad title signal' };
   }
 
   const nowPlaying =
@@ -115,18 +121,10 @@ function detectAudioAd(): { active: boolean; reason: string } {
     if (nowPlaying.querySelector('a[href*="adclick"], a[href*="ads.spotify"]')) {
       return { active: true, reason: 'Detected ad link in now-playing bar' };
     }
-    const skipBtn = document.querySelector<HTMLButtonElement>(
-      '[data-testid="control-button-skip-forward"]'
-    );
-    const contextLink = nowPlaying.querySelector<HTMLAnchorElement>(
-      '[data-testid="context-item-link"], [data-testid="context-item-info-title"] a'
-    );
-    if (skipBtn?.disabled && contextLink?.href) {
-      const isExternal = !contextLink.href.includes('open.spotify.com/track');
-      if (isExternal && /spotify|ad|sponsor/i.test(contextLink.href)) {
-        return { active: true, reason: 'Detected non-skippable sponsor item' };
-      }
-    }
+  }
+
+  if (document.querySelector('[data-testid="ad-slot-container"] audio, [data-testid="ad-slot-container"] video')) {
+    return { active: true, reason: 'Detected active media inside ad slot' };
   }
 
   return { active: false, reason: '' };
@@ -135,8 +133,7 @@ function detectAudioAd(): { active: boolean; reason: string } {
 function countVisualSlots(): void {
   if (!isEngineActive()) return;
   let count = 0;
-  for (const selector of VISUAL_AD_SELECTORS) {
-    if (selector.includes('/premium')) continue;
+  for (const selector of VISUAL_AD_SELECTORS.slice(0, 5)) {
     document.querySelectorAll<HTMLElement>(selector).forEach((el) => {
       if (el.getAttribute(COUNTED_ATTR) === 'true') return;
       el.setAttribute(COUNTED_ATTR, 'true');
@@ -144,7 +141,7 @@ function countVisualSlots(): void {
     });
   }
   if (count > 0) {
-    sendMessageSafe({
+    void safeSendMessage({
       type: 'REPORT_EVENT',
       domain: hostname,
       engine: 'spotify',
@@ -160,7 +157,8 @@ function evaluateSpotifyState(): void {
   if (!isEngineActive()) {
     if (isAdActive) {
       isAdActive = false;
-      sendMessageSafe({ type: 'SPOTIFY_AD_STATE', active: false, domain: hostname });
+      postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
+      void safeSendMessage({ type: 'SPOTIFY_AD_STATE', active: false, domain: hostname });
     }
     return;
   }
@@ -168,7 +166,8 @@ function evaluateSpotifyState(): void {
   const detection = detectAudioAd();
   if (detection.active && !isAdActive) {
     isAdActive = true;
-    sendMessageSafe({
+    postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: true });
+    void safeSendMessage({
       type: 'SPOTIFY_AD_STATE',
       active: true,
       domain: hostname,
@@ -176,7 +175,8 @@ function evaluateSpotifyState(): void {
     });
   } else if (!detection.active && isAdActive) {
     isAdActive = false;
-    sendMessageSafe({
+    postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
+    void safeSendMessage({
       type: 'SPOTIFY_AD_STATE',
       active: false,
       domain: hostname,
@@ -185,7 +185,7 @@ function evaluateSpotifyState(): void {
 }
 
 function scheduleEvaluation(): void {
-  if (checkTimer !== null) return;
+  if (checkTimer !== null || isContextInvalidated()) return;
   checkTimer = window.setTimeout(() => {
     checkTimer = null;
     evaluateSpotifyState();
@@ -197,9 +197,7 @@ function startMonitoring(): void {
   if (!document.documentElement) return;
   ensureVisualStyles();
   if (!domObserver) {
-    domObserver = new MutationObserver(() => {
-      scheduleEvaluation();
-    });
+    domObserver = new MutationObserver(() => scheduleEvaluation());
     domObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
@@ -208,6 +206,7 @@ function startMonitoring(): void {
   }
   if (pollInterval === null) {
     pollInterval = window.setInterval(() => {
+      if (isContextInvalidated()) return;
       evaluateSpotifyState();
     }, 500);
   }
@@ -227,11 +226,15 @@ function stopMonitoring(): void {
     checkTimer = null;
   }
   removeVisualStyles();
-  evaluateSpotifyState();
+  if (isAdActive) {
+    isAdActive = false;
+    postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
+    void safeSendMessage({ type: 'SPOTIFY_AD_STATE', active: false, domain: hostname });
+  }
 }
 
 function applySettingsState(): void {
-  syncDeepSkipToMain();
+  syncConfigToMain();
   if (isEngineActive()) {
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => startMonitoring(), { once: true });
@@ -244,44 +247,109 @@ function applySettingsState(): void {
 }
 
 function bindMainWorldBridge(): void {
-  window.addEventListener('message', (event: MessageEvent) => {
+  const onMessage = (event: MessageEvent) => {
     if (event.origin !== window.location.origin) return;
-    const data = event.data as { source?: string; type?: string; detail?: string } | null;
+    const data = event.data as {
+      source?: string;
+      type?: string;
+      url?: string;
+      reason?: string;
+    } | null;
     if (!data || data.source !== 'VEIL_MAIN') return;
 
     if (data.type === 'VEIL_MAIN_READY') {
-      syncDeepSkipToMain();
+      syncConfigToMain();
       return;
     }
 
-    if (data.type === 'VEIL_DEEP_SKIP_HIT' && isEngineActive() && settings?.spotifyDeepSkip) {
-      sendMessageSafe({
+    if (data.type === 'SPOTIFY_AD_BLOCKED') {
+      void safeSendMessage({
         type: 'REPORT_EVENT',
         domain: hostname,
         engine: 'spotify',
-        action: 'SPOTIFY_DEEP_SKIP',
-        detail: data.detail || 'Neutralized Spotify ad-slot payload',
+        action: 'SPOTIFY_AD_BLOCKED',
+        detail: `Spoofed ad endpoint with 200 OK`,
         count: 1,
-        timeSavedMs: 15000,
+        timeSavedMs: 15_000,
+      });
+      return;
+    }
+
+    if (data.type === 'SPOTIFY_WARP_APPLIED') {
+      void safeSendMessage({
+        type: 'REPORT_EVENT',
+        domain: hostname,
+        engine: 'spotify',
+        action: 'SPOTIFY_WARP',
+        detail: 'Applied 16x fallback warp to active ad',
+        count: 1,
+        timeSavedMs: 15_000,
+      });
+      return;
+    }
+
+    if (data.type === 'SPOTIFY_CIRCUIT_BREAKER') {
+      const reason = data.reason || 'Automatic fail-safe trip';
+      void safeSendMessage({
+        type: 'REPORT_FAILSAFE_STATUS',
+        patch: {
+          spotifyCircuitBreakerTripped: true,
+          spotifyBreakerReason: reason,
+        },
+      });
+      void safeSendMessage({
+        type: 'REPORT_EVENT',
+        domain: hostname,
+        engine: 'spotify',
+        action: 'SPOTIFY_CIRCUIT_BREAKER',
+        detail: `Breaker tripped: ${reason}. Fallback mute active.`,
+        count: 0,
+        timeSavedMs: 0,
       });
     }
+  };
+
+  window.addEventListener('message', onMessage);
+  registerTeardown(() => {
+    window.removeEventListener('message', onMessage);
+    stopMonitoring();
   });
 }
 
 async function init(): Promise<void> {
   bindMainWorldBridge();
-  try {
-    settings = await getSettings();
-  } catch {
-    return;
-  }
+  settings = await getSettings();
+  if (isContextInvalidated()) return;
 
   applySettingsState();
 
-  chrome.storage.onChanged.addListener((changes, areaName) => {
+  safeAddStorageListener((changes, areaName) => {
     if (areaName !== 'local' || !(STORAGE_KEYS.settings in changes)) return;
     settings = changes[STORAGE_KEYS.settings].newValue as VeilSettings;
     applySettingsState();
+  });
+
+  safeAddRuntimeMessageListener((message: RuntimeMessage, _sender, sendResponse) => {
+    if (message.type === 'RESTORE_PAGE') {
+      stopMonitoring();
+      syncConfigToMain();
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (message.type === 'SNOOZE_EXPIRED') {
+      void getSettings().then((s) => {
+        settings = s;
+        applySettingsState();
+      });
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (message.type === 'BREAKER_RESET') {
+      postToMain('VEIL_SPOTIFY_RESET_BREAKER', { enabled: isBlockAndSkipActive() });
+      sendResponse({ ok: true });
+      return true;
+    }
+    return false;
   });
 }
 

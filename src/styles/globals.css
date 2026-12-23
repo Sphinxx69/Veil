@@ -1,0 +1,86 @@
+@import "@fontsource/inter/400.css";
+@import "@fontsource/inter/500.css";
+@import "@fontsource/inter/600.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+@import "@fontsource/jetbrains-mono/600.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #090a0c;
+    color: #f2f4f7;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    margin: 0;
+    padding: 0;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  a:focus-visible {
+    outline: 1px solid rgba(16, 185, 129, 0.7);
+    outline-offset: 2px;
+  }
+}
+
+.veil-card {
+  background-color: #111317;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.veil-well {
+  background-color: #0c0d10;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.veil-popup-shell {
+  width: 380px;
+  height: 560px;
+  overflow: hidden;
+  background-color: #090a0c;
+  position: relative;
+}
+
+.veil-noise {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0.02;
+  pointer-events: none;
+  z-index: 40;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision dark scrollbar for dashboard tables/logs */
+.veil-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.veil-scroll::-webkit-scrollbar-track {
+  background: #090a0c;
+}
+
+.veil-scroll::-webkit-scrollbar-thumb {
+  background: #232730;
+  border-radius: 3px;
+}
+
+.veil-scroll::-webkit-scrollbar-thumb:hover {
+  background: #323846;
+}

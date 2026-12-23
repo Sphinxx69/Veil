@@ -1,0 +1,35 @@
+{
+  "name": "veil-extension",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Post-load stealth ad neutralizer for Chromium and Microsoft Edge (Manifest V3).",
+  "type": "module",
+  "scripts": {
+    "icons": "node scripts/generate-icons.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:ui": "vite build",
+    "build:scripts": "node scripts/build-scripts.mjs",
+    "build": "npm run icons && npm run typecheck && npm run build:ui && npm run build:scripts",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^5.1.1",
+    "@fontsource/jetbrains-mono": "^5.1.1",
+    "framer-motion": "^11.15.0",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "esbuild": "^0.24.2",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}

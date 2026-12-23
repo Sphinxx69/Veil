@@ -9,22 +9,65 @@ import { getSettings } from '../shared/storage';
 import { STORAGE_KEYS, type RuntimeMessage, type VeilSettings } from '../shared/types';
 import { isDomainSnoozed, isDomainWhitelisted, normalizeDomain } from '../shared/utils';
 
+type SpotifyAdSignal = 'STRUCTURAL_CONTROLS' | 'STRUCTURAL_DOM' | 'LOCALE_PANEL';
+
 const STYLE_ID = 'veil-spotify-styles';
 const COUNTED_ATTR = 'data-veil-sp-counted';
 
-const SPOTIFY_AD_TITLE_PATTERNS = [
-  /\badvertisement\b/i,
-  /^spotify\s*[–-]\s*advertisement/i,
-  /\bреклама\b/i,
-  /\bwerbung\b/i,
-  /\bpublicité\b/i,
-  /\banuncio\b/i,
-  /\bpublicidad\b/i,
-  /\bpubblicità\b/i,
-  /\banúncio\b/i,
-  /\badvertentie\b/i,
-  /\b广告\b/,
-  /\b広告\b/,
+// Use Unicode property escapes instead of \b so Cyrillic and accented words match reliably.
+const LOCALE_WORD_TERMS = [
+  'Advertisement',
+  'Playback will continue after',
+  'Реклама',
+  'Объявление',
+  'Воспроизведение продолжится после перерыва',
+  'До окончания перерыва',
+  'Werbung',
+  'Anzeige',
+  'Publicité',
+  'Anuncio',
+  'Publicidad',
+  'Anúncio',
+  'Pubblicità',
+  'Reklama',
+  'Reklam',
+  'Advertentie',
+];
+
+const SPOTIFY_LOCALE_PATTERNS = [
+  new RegExp(`(?<![\\p{L}\\p{N}])(?:${LOCALE_WORD_TERMS.join('|')})(?![\\p{L}\\p{N}])`, 'iu'),
+  /広告|광고/,
+];
+
+const SPOTIFY_EXACT_LOCALE_LABELS = new Set([
+  'advertisement',
+  'реклама',
+  'объявление',
+  'werbung',
+  'anzeige',
+  'publicité',
+  'anuncio',
+  'publicidad',
+  'anúncio',
+  'pubblicità',
+  'reklama',
+  'reklam',
+  'advertentie',
+  '広告',
+  '광고',
+]);
+
+const SPOTIFY_BREAK_PHRASES = [
+  /playback will continue after/i,
+  /воспроизведение продолжится после перерыва/iu,
+  /до окончания перерыва/iu,
+];
+
+const STRUCTURAL_DOM_MARKERS = [
+  '[data-testid="context-item-info-ad-title"]',
+  '[data-testid="ad-break-indicator"]',
+  'a[href*="adclick"]',
+  'a[href*="doubleclick"]',
 ];
 
 const VISUAL_AD_SELECTORS = [
@@ -39,11 +82,39 @@ const VISUAL_AD_SELECTORS = [
   '[data-testid="top-bar-upgrade-button"]',
 ];
 
+const TRACK_LINK_SELECTOR = 'a[href^="/track/"], a[href^="/album/"], a[href^="/episode/"]';
+
+const AD_PANEL_SELECTOR =
+  '[data-testid="NPV_Panel_OpenDiv"], [data-testid="now-playing-view"], [data-testid="ad-break-indicator"], aside[aria-label], [role="complementary"]';
+
+const EVAL_THROTTLE_MS = 500;
+const VISUAL_SLOT_THROTTLE_MS = 2000;
+const MAX_PANEL_CONTAINERS = 6;
+const MAX_LOCALE_NODES = 120;
+
+const LEAK_TRACE_KEYWORDS = [
+  'spotify',
+  'scdn',
+  'akamai',
+  'cloudfront',
+  'mp3',
+  'audio',
+  'ad',
+  'storage-resolve',
+];
+
 const hostname = normalizeDomain(window.location.hostname) || 'open.spotify.com';
 let settings: VeilSettings | null = null;
 let isAdActive = false;
+let activeSignal: SpotifyAdSignal | null = null;
+let activeSignalDetail = '';
+let lastPositionText = '';
+let lastPositionAdvanceAt = 0;
 let domObserver: MutationObserver | null = null;
 let checkTimer: number | null = null;
+let lastEvalAt = 0;
+let lastVisualCountAt = 0;
+let isEvaluating = false;
 let pollInterval: number | null = null;
 
 function isEngineActive(): boolean {
@@ -104,114 +175,369 @@ function removeVisualStyles(): void {
   document.getElementById(STYLE_ID)?.remove();
 }
 
-function detectAudioAd(): { active: boolean; reason: string } {
-  const title = document.title || '';
-  if (SPOTIFY_AD_TITLE_PATTERNS.some((pattern) => pattern.test(title))) {
-    return { active: true, reason: 'Detected localized ad title signal' };
+function parseTimeSeconds(raw: string | null | undefined): number {
+  if (!raw) return -1;
+  const cleaned = raw.trim().replace(/^[-−]/, '');
+  if (!cleaned) return -1;
+  const parts = cleaned.split(':').map((p) => Number.parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return -1;
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return -1;
+}
+
+function isButtonDisabled(el: Element | null): boolean {
+  if (!el) return false;
+  if (el instanceof HTMLButtonElement && el.disabled) return true;
+  if (el.hasAttribute('disabled')) return true;
+  return el.getAttribute('aria-disabled') === 'true';
+}
+
+function matchesLocalePattern(text: string): boolean {
+  if (!text) return false;
+  return SPOTIFY_LOCALE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function isPlaybackActive(): boolean {
+  const posEl = document.querySelector('[data-testid="playback-position"]');
+  const posText = (posEl?.textContent || '').trim();
+  if (posText && posText !== lastPositionText) {
+    const posSec = parseTimeSeconds(posText);
+    if (posSec >= 0) {
+      lastPositionText = posText;
+      if (posSec > 0) {
+        lastPositionAdvanceAt = Date.now();
+      }
+    }
   }
 
+  const playPauseBtn = document.querySelector('[data-testid="control-button-playpause"]');
+  const svg = playPauseBtn?.querySelector('svg');
+  if (svg) {
+    const shapes = svg.querySelectorAll('path, rect, polygon');
+    if (shapes.length >= 2) {
+      return true;
+    }
+    if (shapes.length === 1) {
+      const pathD = shapes[0].getAttribute('d') || '';
+      const moveCommands = pathD.match(/[Mm]/g);
+      if (moveCommands && moveCommands.length >= 2) {
+        return true;
+      }
+      // Single-shape play triangle means paused unless position counter is actively ticking.
+      return Date.now() - lastPositionAdvanceAt < 1200;
+    }
+  }
+
+  return lastPositionAdvanceAt > 0 && Date.now() - lastPositionAdvanceAt < 2500;
+}
+
+function detectStructuralControls(): { active: boolean; signal?: SpotifyAdSignal; reason: string } {
+  const skipBack = document.querySelector('[data-testid="control-button-skip-back"]');
+  const skipForward = document.querySelector('[data-testid="control-button-skip-forward"]');
+  if (!skipBack || !skipForward) {
+    return { active: false, reason: '' };
+  }
+  if (!isButtonDisabled(skipBack) || !isButtonDisabled(skipForward)) {
+    return { active: false, reason: '' };
+  }
   const nowPlaying =
     document.querySelector('[data-testid="now-playing-widget"]') ||
-    document.querySelector('[data-testid="now-playing-bar"]');
+    document.querySelector('[data-testid="now-playing-bar"]') ||
+    document.querySelector('footer');
+  if (nowPlaying && nowPlaying.querySelector(TRACK_LINK_SELECTOR)) {
+    return { active: false, reason: '' };
+  }
+  if (!isPlaybackActive()) {
+    return { active: false, reason: '' };
+  }
+  return {
+    active: true,
+    signal: 'STRUCTURAL_CONTROLS',
+    reason: 'Skip controls disabled with no track/episode link during playback',
+  };
+}
 
-  if (nowPlaying) {
-    if (nowPlaying.querySelector('[data-testid="context-item-info-ad-title"]')) {
-      return { active: true, reason: 'Detected ad metadata in player' };
-    }
-    if (nowPlaying.querySelector('a[href*="adclick"], a[href*="ads.spotify"]')) {
-      return { active: true, reason: 'Detected ad link in now-playing bar' };
+function detectStructuralDom(): { active: boolean; signal?: SpotifyAdSignal; reason: string } {
+  const containers = document.querySelectorAll(
+    'footer, [data-testid="now-playing-bar"], [data-testid="now-playing-widget"]'
+  );
+  const markerSelector = STRUCTURAL_DOM_MARKERS.join(', ');
+  for (const container of containers) {
+    if (container.querySelector(markerSelector)) {
+      return {
+        active: true,
+        signal: 'STRUCTURAL_DOM',
+        reason: 'Detected structural ad marker in player bar',
+      };
     }
   }
 
-  if (document.querySelector('[data-testid="ad-slot-container"] audio, [data-testid="ad-slot-container"] video')) {
-    return { active: true, reason: 'Detected active media inside ad slot' };
+  if (
+    document.querySelector(
+      '[data-testid="ad-slot-container"] audio, [data-testid="ad-slot-container"] video'
+    )
+  ) {
+    return {
+      active: true,
+      signal: 'STRUCTURAL_DOM',
+      reason: 'Detected active media inside ad slot',
+    };
   }
+
+  return { active: false, reason: '' };
+}
+
+function collectPanelContainers(): Element[] {
+  const matched = document.querySelectorAll(AD_PANEL_SELECTOR);
+  const panels: Element[] = [];
+  for (let i = 0; i < matched.length && panels.length < MAX_PANEL_CONTAINERS; i += 1) {
+    panels.push(matched[i]);
+  }
+  return panels;
+}
+
+function detectLocalePanel(): { active: boolean; signal?: SpotifyAdSignal; reason: string } {
+  const title = document.title || '';
+  if (matchesLocalePattern(title)) {
+    return {
+      active: true,
+      signal: 'LOCALE_PANEL',
+      reason: 'Matched localized ad label in page title',
+    };
+  }
+
+  const barSelectors = ['[data-testid="now-playing-widget"]', '[data-testid="now-playing-bar"]'];
+  for (const sel of barSelectors) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (text.length > 0 && text.length <= 240 && matchesLocalePattern(text)) {
+      return {
+        active: true,
+        signal: 'LOCALE_PANEL',
+        reason: 'Matched localized ad label in now-playing bar',
+      };
+    }
+  }
+
+  const panels = collectPanelContainers();
+  let scannedNodes = 0;
+  for (const panel of panels) {
+    const fullText = (panel.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!fullText || fullText.length > 4000) continue;
+    if (SPOTIFY_BREAK_PHRASES.some((re) => re.test(fullText))) {
+      return {
+        active: true,
+        signal: 'LOCALE_PANEL',
+        reason: 'Matched localized ad break phrase in panel container',
+      };
+    }
+
+    const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode()) && scannedNodes < MAX_LOCALE_NODES) {
+      scannedNodes += 1;
+      const text = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (!text || text.length > 140) continue;
+      const lower = text.toLowerCase();
+      if (
+        SPOTIFY_EXACT_LOCALE_LABELS.has(lower) ||
+        SPOTIFY_BREAK_PHRASES.some((re) => re.test(text)) ||
+        /広告|광고/.test(text)
+      ) {
+        return {
+          active: true,
+          signal: 'LOCALE_PANEL',
+          reason: 'Matched localized ad break indicator in sidebar panel',
+        };
+      }
+    }
+    if (scannedNodes >= MAX_LOCALE_NODES) break;
+  }
+
+  return { active: false, reason: '' };
+}
+
+function detectAudioAd(): { active: boolean; signal?: SpotifyAdSignal; reason: string } {
+  const controls = detectStructuralControls();
+  if (controls.active) return controls;
+
+  const dom = detectStructuralDom();
+  if (dom.active) return dom;
+
+  const locale = detectLocalePanel();
+  if (locale.active) return locale;
 
   return { active: false, reason: '' };
 }
 
 function countVisualSlots(): void {
   if (!isEngineActive()) return;
-  let count = 0;
-  for (const selector of VISUAL_AD_SELECTORS.slice(0, 5)) {
-    document.querySelectorAll<HTMLElement>(selector).forEach((el) => {
-      if (el.getAttribute(COUNTED_ATTR) === 'true') return;
-      el.setAttribute(COUNTED_ATTR, 'true');
-      count += 1;
-    });
+  const now = Date.now();
+  if (now - lastVisualCountAt < VISUAL_SLOT_THROTTLE_MS) return;
+  lastVisualCountAt = now;
+  try {
+    let count = 0;
+    for (const selector of VISUAL_AD_SELECTORS.slice(0, 5)) {
+      document.querySelectorAll<HTMLElement>(selector).forEach((el) => {
+        if (el.getAttribute(COUNTED_ATTR) === 'true') return;
+        el.setAttribute(COUNTED_ATTR, 'true');
+        count += 1;
+      });
+    }
+    if (count > 0) {
+      void safeSendMessage({
+        type: 'REPORT_EVENT',
+        domain: hostname,
+        engine: 'spotify',
+        action: 'WEB_GHOST',
+        detail: count === 1 ? 'Ghosted 1 Spotify banner slot' : `Ghosted ${count} Spotify banner slots`,
+        count,
+        timeSavedMs: 0,
+      });
+    }
+  } catch {
+    // Ignore visual slot counting errors.
   }
-  if (count > 0) {
+}
+
+function captureAdLeakTrace(): void {
+  try {
+    const entries = performance.getEntriesByType('resource').slice(-20);
+    const seen = new Set<string>();
+    const urls: string[] = [];
+    for (const entry of entries) {
+      const name = entry.name || '';
+      const lower = name.toLowerCase();
+      if (!LEAK_TRACE_KEYWORDS.some((kw) => lower.includes(kw))) continue;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      urls.push(name);
+    }
+
+    console.debug('[Veil Spotify Trace]', urls);
+
+    let detail = 'Ad leak trace: no matching resource entries';
+    if (urls.length > 0) {
+      const compact = urls.map((raw) => {
+        try {
+          const u = new URL(raw);
+          return `${u.host}${u.pathname}`;
+        } catch {
+          return raw;
+        }
+      });
+      detail = `Ad leak trace (${urls.length}): ${compact.join(' | ')}`.slice(0, 240);
+    }
+
     void safeSendMessage({
       type: 'REPORT_EVENT',
       domain: hostname,
       engine: 'spotify',
-      action: 'WEB_GHOST',
-      detail: count === 1 ? 'Ghosted 1 Spotify banner slot' : `Ghosted ${count} Spotify banner slots`,
-      count,
+      action: 'SPOTIFY_AD_LEAK_TRACE',
+      detail,
+      count: 0,
       timeSavedMs: 0,
     });
+  } catch {
+    // Diagnostics must never interfere with muting.
   }
 }
 
 function evaluateSpotifyState(): void {
-  if (!isEngineActive()) {
-    if (isAdActive) {
-      isAdActive = false;
-      postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
-      void safeSendMessage({ type: 'SPOTIFY_AD_STATE', active: false, domain: hostname });
+  if (isEvaluating) return;
+  isEvaluating = true;
+  lastEvalAt = Date.now();
+  try {
+    if (!isEngineActive()) {
+      if (isAdActive) {
+        const detail = activeSignalDetail;
+        isAdActive = false;
+        activeSignal = null;
+        activeSignalDetail = '';
+        postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
+        void safeSendMessage({
+          type: 'SPOTIFY_AD_STATE',
+          active: false,
+          domain: hostname,
+          detail: detail || undefined,
+        });
+      }
+      return;
     }
-    return;
-  }
 
-  const detection = detectAudioAd();
-  if (detection.active && !isAdActive) {
-    isAdActive = true;
-    postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: true });
-    void safeSendMessage({
-      type: 'SPOTIFY_AD_STATE',
-      active: true,
-      domain: hostname,
-      detail: detection.reason,
-    });
-  } else if (!detection.active && isAdActive) {
-    isAdActive = false;
-    postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
-    void safeSendMessage({
-      type: 'SPOTIFY_AD_STATE',
-      active: false,
-      domain: hostname,
-    });
+    const detection = detectAudioAd();
+    if (detection.active && !isAdActive) {
+      isAdActive = true;
+      activeSignal = detection.signal ?? 'STRUCTURAL_DOM';
+      activeSignalDetail = `[${activeSignal}] ${detection.reason}`;
+      console.debug(`[Veil Spotify] Ad detected: ${activeSignalDetail}`);
+      postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: true });
+      void safeSendMessage({
+        type: 'SPOTIFY_AD_STATE',
+        active: true,
+        domain: hostname,
+        detail: activeSignalDetail,
+      });
+      captureAdLeakTrace();
+    } else if (!detection.active && isAdActive) {
+      const detail = activeSignalDetail;
+      isAdActive = false;
+      activeSignal = null;
+      activeSignalDetail = '';
+      postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
+      void safeSendMessage({
+        type: 'SPOTIFY_AD_STATE',
+        active: false,
+        domain: hostname,
+        detail: detail || undefined,
+      });
+    }
+  } catch {
+    // Guard evaluation must never throw into timers or page threads.
+  } finally {
+    isEvaluating = false;
   }
 }
 
 function scheduleEvaluation(): void {
-  if (checkTimer !== null || isContextInvalidated()) return;
+  if (isContextInvalidated() || checkTimer !== null) return;
+  const elapsed = Date.now() - lastEvalAt;
+  const delayMs = Math.max(0, EVAL_THROTTLE_MS - elapsed);
   checkTimer = window.setTimeout(() => {
     checkTimer = null;
+    if (isContextInvalidated()) return;
     evaluateSpotifyState();
     countVisualSlots();
-  }, 150);
+  }, delayMs);
 }
 
 function startMonitoring(): void {
-  if (!document.documentElement) return;
+  const root = document.body || document.documentElement;
+  if (!root) return;
   ensureVisualStyles();
   if (!domObserver) {
     domObserver = new MutationObserver(() => scheduleEvaluation());
-    domObserver.observe(document.documentElement, {
+    domObserver.observe(root, {
       childList: true,
       subtree: true,
-      characterData: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'aria-disabled', 'data-testid'],
     });
   }
   if (pollInterval === null) {
     pollInterval = window.setInterval(() => {
       if (isContextInvalidated()) return;
       evaluateSpotifyState();
-    }, 500);
+      countVisualSlots();
+    }, 1000);
   }
-  evaluateSpotifyState();
-  countVisualSlots();
+  scheduleEvaluation();
 }
 
 function stopMonitoring(): void {
@@ -227,9 +553,17 @@ function stopMonitoring(): void {
   }
   removeVisualStyles();
   if (isAdActive) {
+    const detail = activeSignalDetail;
     isAdActive = false;
+    activeSignal = null;
+    activeSignalDetail = '';
     postToMain('VEIL_SPOTIFY_AD_ACTIVE', { active: false });
-    void safeSendMessage({ type: 'SPOTIFY_AD_STATE', active: false, domain: hostname });
+    void safeSendMessage({
+      type: 'SPOTIFY_AD_STATE',
+      active: false,
+      domain: hostname,
+      detail: detail || undefined,
+    });
   }
 }
 
@@ -253,6 +587,7 @@ function bindMainWorldBridge(): void {
       source?: string;
       type?: string;
       url?: string;
+      detail?: string;
       reason?: string;
     } | null;
     if (!data || data.source !== 'VEIL_MAIN') return;
@@ -268,7 +603,10 @@ function bindMainWorldBridge(): void {
         domain: hostname,
         engine: 'spotify',
         action: 'SPOTIFY_AD_BLOCKED',
-        detail: `Spoofed ad endpoint with 200 OK`,
+        detail:
+          typeof data.detail === 'string' && data.detail
+            ? data.detail
+            : 'Spoofed ad endpoint with 200 OK',
         count: 1,
         timeSavedMs: 15_000,
       });

@@ -38,11 +38,13 @@ const SESSION_KEYS = {
   mutedTabs: 'veil_muted_tabs',
   tabStates: 'veil_tab_states',
   spotifyStarts: 'veil_spotify_ad_starts',
+  spotifySignals: 'veil_spotify_ad_signals',
   failSafe: 'veil_failsafe_state',
 } as const;
 
 const SNOOZE_ALARM_PREFIX = 'veil_snooze:';
 const MAX_DAILY_KEYS = 14;
+const SILENT_MP3_ASSET = 'assets/noop-0.5s.mp3';
 
 const BADGE_BG = '#181A20';
 const BADGE_TEXT = '#ECEEF2';
@@ -55,6 +57,7 @@ interface SessionSnapshot {
   mutedByVeilTabs: number[];
   tabStates: Record<string, TabRuntimeState>;
   spotifyAdStarts: Record<string, number>;
+  spotifyAdSignals: Record<string, string>;
   failSafe: FailSafeState;
 }
 
@@ -84,6 +87,7 @@ async function readSession(): Promise<SessionSnapshot> {
     mutedByVeilTabs: [],
     tabStates: {},
     spotifyAdStarts: {},
+    spotifyAdSignals: {},
     failSafe: { ...DEFAULT_FAILSAFE_STATE },
   };
   if (!chrome.storage.session) return empty;
@@ -92,6 +96,7 @@ async function readSession(): Promise<SessionSnapshot> {
       SESSION_KEYS.mutedTabs,
       SESSION_KEYS.tabStates,
       SESSION_KEYS.spotifyStarts,
+      SESSION_KEYS.spotifySignals,
       SESSION_KEYS.failSafe,
     ]);
     const mutedArr = Array.isArray(raw[SESSION_KEYS.mutedTabs])
@@ -107,12 +112,16 @@ async function readSession(): Promise<SessionSnapshot> {
       raw[SESSION_KEYS.spotifyStarts] && typeof raw[SESSION_KEYS.spotifyStarts] === 'object'
         ? (raw[SESSION_KEYS.spotifyStarts] as Record<string, number>)
         : {};
+    const spotifyAdSignals =
+      raw[SESSION_KEYS.spotifySignals] && typeof raw[SESSION_KEYS.spotifySignals] === 'object'
+        ? (raw[SESSION_KEYS.spotifySignals] as Record<string, string>)
+        : {};
     const rawFail = raw[SESSION_KEYS.failSafe] as Partial<FailSafeState> | undefined;
     const failSafe: FailSafeState = {
       ...DEFAULT_FAILSAFE_STATE,
       ...(rawFail && typeof rawFail === 'object' ? rawFail : {}),
     };
-    return { mutedByVeilTabs: mutedArr, tabStates, spotifyAdStarts, failSafe };
+    return { mutedByVeilTabs: mutedArr, tabStates, spotifyAdStarts, spotifyAdSignals, failSafe };
   } catch {
     return empty;
   }
@@ -129,6 +138,9 @@ async function writeSession(partial: Partial<SessionSnapshot>): Promise<void> {
   }
   if (partial.spotifyAdStarts !== undefined) {
     payload[SESSION_KEYS.spotifyStarts] = partial.spotifyAdStarts;
+  }
+  if (partial.spotifyAdSignals !== undefined) {
+    payload[SESSION_KEYS.spotifySignals] = partial.spotifyAdSignals;
   }
   if (partial.failSafe !== undefined) {
     payload[SESSION_KEYS.failSafe] = partial.failSafe;
@@ -168,11 +180,13 @@ async function recoverOrphanedMutedTabs(): Promise<void> {
         };
       }
       delete snap.spotifyAdStarts[key];
+      delete snap.spotifyAdSignals[key];
     }
     await writeSession({
       mutedByVeilTabs: [],
       tabStates: snap.tabStates,
       spotifyAdStarts: snap.spotifyAdStarts,
+      spotifyAdSignals: snap.spotifyAdSignals,
     });
   });
 }
@@ -332,7 +346,7 @@ async function handleSpotifyAdState(
   const cleanDomain = normalizeDomain(domain || 'open.spotify.com') || 'open.spotify.com';
 
   if (active) {
-    const nextState = await enqueueSessionUpdate(async (snap) => {
+    const { state: nextState, didMute } = await enqueueSessionUpdate(async (snap) => {
       const key = String(tabId);
       const state = snap.tabStates[key] ?? makeDefaultTabState(tabId);
       state.domain = cleanDomain;
@@ -342,18 +356,23 @@ async function handleSpotifyAdState(
       if (!snap.spotifyAdStarts[key]) {
         snap.spotifyAdStarts[key] = Date.now();
       }
+      if (detail) {
+        snap.spotifyAdSignals[key] = detail;
+      }
 
       // Never override manual tab muting; track only tabs muted by Veil itself.
       const mutedSet = new Set(snap.mutedByVeilTabs);
+      let mutedNow = false;
       try {
         const tab = await chrome.tabs.get(tabId);
-        if (!tab.mutedInfo?.muted && !mutedSet.has(tabId)) {
+        if (!tab.mutedInfo?.muted) {
           await chrome.tabs.update(tabId, { muted: true });
           mutedSet.add(tabId);
           state.mutedByVeil = true;
+          mutedNow = true;
         }
-      } catch {
-        // Tab may have closed.
+      } catch (err) {
+        console.warn('[Veil SW] Failed to mute Spotify tab:', err);
       }
 
       snap.tabStates[key] = state;
@@ -361,17 +380,31 @@ async function handleSpotifyAdState(
         mutedByVeilTabs: Array.from(mutedSet),
         tabStates: snap.tabStates,
         spotifyAdStarts: snap.spotifyAdStarts,
+        spotifyAdSignals: snap.spotifyAdSignals,
       });
-      return state;
+      return { state, didMute: mutedNow };
     });
     await updateTabBadge(tabId, nextState);
+    if (didMute) {
+      await recordEvent({
+        tabId,
+        domain: cleanDomain,
+        engine: 'spotify',
+        action: 'SPOTIFY_TAB_MUTED',
+        detail: detail ? `Muted Spotify tab: ${detail}` : 'Muted Spotify tab during ad break',
+        count: 0,
+        timeSavedMs: 0,
+      });
+    }
     return;
   }
 
-  const { startedAt, state } = await enqueueSessionUpdate(async (snap) => {
+  const { startedAt, storedSignal, state } = await enqueueSessionUpdate(async (snap) => {
     const key = String(tabId);
     const adStart = snap.spotifyAdStarts[key];
+    const savedSignal = snap.spotifyAdSignals[key];
     delete snap.spotifyAdStarts[key];
+    delete snap.spotifyAdSignals[key];
 
     const current = snap.tabStates[key] ?? makeDefaultTabState(tabId);
     current.domain = cleanDomain;
@@ -391,8 +424,9 @@ async function handleSpotifyAdState(
       mutedByVeilTabs: Array.from(mutedSet),
       tabStates: snap.tabStates,
       spotifyAdStarts: snap.spotifyAdStarts,
+      spotifyAdSignals: snap.spotifyAdSignals,
     });
-    return { startedAt: adStart, state: current };
+    return { startedAt: adStart, storedSignal: savedSignal, state: current };
   });
 
   await updateTabBadge(tabId, state);
@@ -400,13 +434,17 @@ async function handleSpotifyAdState(
   if (typeof startedAt === 'number') {
     const durationMs = Math.max(0, Date.now() - startedAt);
     const seconds = Math.round(durationMs / 1000);
+    const rawSignal = detail || storedSignal || '';
+    const signalMatch = rawSignal.match(/^\[([A-Z_]+)\]/);
+    const baseText =
+      seconds > 0 ? `Muted audio ad for ${seconds}s` : 'Muted audio ad via tab guard';
+    const logDetail = signalMatch ? `[${signalMatch[1]}] ${baseText}` : rawSignal || baseText;
     await recordEvent({
       tabId,
       domain: cleanDomain,
       engine: 'spotify',
       action: 'SPOTIFY_MUTE',
-      detail:
-        detail || (seconds > 0 ? `Muted audio ad for ${seconds}s` : 'Muted audio ad via tab guard'),
+      detail: logDetail,
       count: 1,
       timeSavedMs: durationMs,
     });
@@ -492,15 +530,56 @@ async function cancelSnooze(domain: string): Promise<VeilSettings> {
   return updated;
 }
 
+async function checkSpotifySilentMediaReady(
+  dnrActive: boolean
+): Promise<{ ready: boolean; assetBytes: number }> {
+  if (!dnrActive) {
+    return { ready: false, assetBytes: 0 };
+  }
+  try {
+    const enabledRulesets = chrome.declarativeNetRequest?.getEnabledRulesets
+      ? await chrome.declarativeNetRequest.getEnabledRulesets()
+      : [];
+    if (!enabledRulesets.includes(DNR_SPOTIFY_RULESET_ID)) {
+      return { ready: false, assetBytes: 0 };
+    }
+
+    const war = chrome.runtime.getManifest().web_accessible_resources ?? [];
+    const hasAssetDeclared = war.some(
+      (entry) =>
+        typeof entry === 'object' &&
+        entry !== null &&
+        'resources' in entry &&
+        Array.isArray(entry.resources) &&
+        entry.resources.includes(SILENT_MP3_ASSET)
+    );
+    if (!hasAssetDeclared) {
+      return { ready: false, assetBytes: 0 };
+    }
+
+    const res = await fetch(chrome.runtime.getURL(SILENT_MP3_ASSET));
+    if (!res.ok) {
+      return { ready: false, assetBytes: 0 };
+    }
+    const buf = await res.arrayBuffer();
+    return { ready: buf.byteLength > 1024, assetBytes: buf.byteLength };
+  } catch {
+    return { ready: false, assetBytes: 0 };
+  }
+}
+
 async function getDiagnosticsSnapshot(): Promise<DiagnosticsSnapshot> {
   const [settings, snap, integrity] = await Promise.all([
     getSettings(),
     readSession(),
     getStorageIntegrityInfo(),
   ]);
+  const silentMedia = await checkSpotifySilentMediaReady(snap.failSafe.dnrSpotifyActive);
   return {
     serviceWorkerAlive: true,
     dnrSpotifyActive: snap.failSafe.dnrSpotifyActive,
+    spotifySilentRedirectReady: silentMedia.ready,
+    spotifySilentAssetBytes: silentMedia.assetBytes,
     youtubeSeekDegraded: snap.failSafe.youtubeSeekDegraded,
     youtubeSeekStallCount: snap.failSafe.youtubeSeekStallCount,
     spotifyCircuitBreakerTripped: snap.failSafe.spotifyCircuitBreakerTripped,
@@ -553,10 +632,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     mutedSet.delete(tabId);
     delete snap.tabStates[key];
     delete snap.spotifyAdStarts[key];
+    delete snap.spotifyAdSignals[key];
     await writeSession({
       mutedByVeilTabs: Array.from(mutedSet),
       tabStates: snap.tabStates,
       spotifyAdStarts: snap.spotifyAdStarts,
+      spotifyAdSignals: snap.spotifyAdSignals,
     });
   });
 });
@@ -573,6 +654,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       if (mutedSet.has(tabId) && parsed.engine !== 'spotify') {
         mutedSet.delete(tabId);
         delete snap.spotifyAdStarts[key];
+        delete snap.spotifyAdSignals[key];
         await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
       }
 

@@ -8,6 +8,13 @@ import {
 import { getSettings } from '../shared/storage';
 import { STORAGE_KEYS, type RuntimeMessage, type VeilSettings } from '../shared/types';
 import { isDomainSnoozed, isDomainWhitelisted, normalizeDomain } from '../shared/utils';
+import {
+  ALL_BUILTIN_AD_SELECTORS,
+  ANTI_ADBLOCK_WALL_PHRASES,
+  ANTI_ADBLOCK_WALL_SELECTORS,
+  GLOBAL_AD_LABEL_RE,
+  STRICT_WALL_VENDOR_TOKENS,
+} from './ad-networks';
 
 const GHOST_ATTR = 'data-veil-ghosted';
 const COUNTED_ATTR = 'data-veil-counted';
@@ -16,68 +23,6 @@ const PICKER_HOST_ID = 'veil-picker-host';
 const TOAST_HOST_ID = 'veil-toast-host';
 const MAX_SHADOW_DEPTH = 2;
 
-const BUILTIN_AD_SELECTORS = [
-  // Global ad networks
-  'ins.adsbygoogle',
-  'iframe[src*="doubleclick.net"]',
-  'iframe[src*="googlesyndication.com"]',
-  'iframe[src*="googleadservices.com"]',
-  'iframe[src*="adnxs.com"]',
-  'iframe[src*="criteo.com"]',
-  'iframe[src*="criteo.net"]',
-  'iframe[src*="mgid.com"]',
-  'iframe[src*="taboola.com"]',
-  'iframe[src*="outbrain.com"]',
-  'iframe[src*="amazon-adsystem.com"]',
-  'iframe[id^="google_ads_iframe"]',
-  'iframe[name^="google_ads_iframe"]',
-  'div[id^="div-gpt-ad"]',
-  'div[id^="google_ads_iframe"]',
-  '[data-ad-slot]',
-  '[data-google-query-id]',
-  '[data-ad-unit]',
-  '.OUTBRAIN',
-  '[id^="taboola-below-"]',
-  '[id^="taboola-right-"]',
-  '.taboola-widget',
-  '[class*="mgwidget"]',
-  '[id^="M"][id*="Composite"]',
-  'aside[aria-label*="advertisement" i]',
-  'section[aria-label*="advertisement" i]',
-  // RuNet / CIS networks
-  '[id^="yandex_rtb_"]',
-  '[id^="adfox_"]',
-  '[data-adfox-id]',
-  '.ya-rtb-block',
-  'iframe[src*="yastatic.net/pcode"]',
-  'iframe[src*="adfox.ru"]',
-  'iframe[src*="vk.com/rtrg"]',
-  'div[class*="smi2"]',
-  // Outstream / sticky video ad wrappers
-  'div[id^="primis_"]',
-  '.primis-player-container',
-  '[data-cnx-spot-id]',
-  '.cnx-main-container',
-  '[data-anyclip-widget]',
-  '.anyclip-widget-container',
-  '.teads-inread',
-  '.teads-ui-components-label',
-];
-
-const ANTI_MODAL_KEYWORDS = [
-  'adblock',
-  'ad-block',
-  'ad blocker',
-  'disable your ad',
-  'whitelist this site',
-  'turn off your ad',
-  'allow ads',
-  'fc-ab-root',
-  'admiral',
-  'tp-modal',
-];
-
-const AD_LABEL_RE = /\b(advertisement|sponsored|promoted|ad)\b|реклама|спонсировано/gi;
 const PROTECTED_TAGS = new Set([
   'HTML',
   'BODY',
@@ -172,7 +117,7 @@ function removeAllStealthStylesheets(): void {
 function getStrippedVisibleTextLength(el: HTMLElement): number {
   const raw = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
   if (!raw) return 0;
-  return raw.replace(AD_LABEL_RE, '').replace(/\s+/g, ' ').trim().length;
+  return raw.replace(GLOBAL_AD_LABEL_RE, '').replace(/\s+/g, ' ').trim().length;
 }
 
 function passesAntiBlankPageGuard(el: HTMLElement): boolean {
@@ -198,7 +143,15 @@ function passesAntiBlankPageGuard(el: HTMLElement): boolean {
 
 function hasAdContent(el: HTMLElement): boolean {
   if (el.tagName === 'IFRAME' || el.tagName === 'INS') return true;
-  if (el.hasAttribute('data-google-query-id') || el.hasAttribute('data-ad-slot')) return true;
+  if (
+    el.hasAttribute('data-google-query-id') ||
+    el.hasAttribute('data-ad-slot') ||
+    el.hasAttribute('data-ad-unit') ||
+    el.hasAttribute('data-adfox-id') ||
+    el.hasAttribute('data-ad-network')
+  ) {
+    return true;
+  }
   if (el.querySelector('iframe, ins, img, video, audio, svg, a[href], canvas')) return true;
   return Boolean(el.textContent && el.textContent.trim().length > 0);
 }
@@ -395,9 +348,7 @@ function scanAndUnlockModals(): void {
   const vh = window.innerHeight || document.documentElement.clientHeight;
   let ghostedWall = false;
 
-  const candidates = document.querySelectorAll<HTMLElement>(
-    'div[role="dialog"], .fc-ab-root, .admiral-modal, [class*="admiral" i], .tp-modal, .tp-backdrop, [id*="adblock" i]'
-  );
+  const candidates = document.querySelectorAll<HTMLElement>(ANTI_ADBLOCK_WALL_SELECTORS);
   candidates.forEach((el) => {
     if (el.getAttribute(GHOST_ATTR) === 'true' || isVeilOwnNode(el)) return;
     if (PROTECTED_TAGS.has(el.tagName)) return;
@@ -408,9 +359,15 @@ function scanAndUnlockModals(): void {
 
     const text = (el.textContent || '').toLowerCase().slice(0, 600);
     const idClass = `${el.id} ${typeof el.className === 'string' ? el.className : ''}`.toLowerCase();
-    const matchesWall = ANTI_MODAL_KEYWORDS.some(
-      (kw) => text.includes(kw) || idClass.includes(kw)
-    );
+    const isSourcepoint =
+      el.id.startsWith('sp_message_container_') || el.classList.contains('sp_message_container');
+    const hasSourcepointWallFrame =
+      isSourcepoint &&
+      Boolean(el.querySelector('iframe[src*="adblock" i], iframe[src*="recovery" i]'));
+    const matchesWall =
+      STRICT_WALL_VENDOR_TOKENS.some((token) => idClass.includes(token)) ||
+      ANTI_ADBLOCK_WALL_PHRASES.some((phrase) => text.includes(phrase) || idClass.includes(phrase)) ||
+      hasSourcepointWallFrame;
     if (!matchesWall) return;
 
     const rect = el.getBoundingClientRect();
@@ -511,7 +468,7 @@ function runScan(): void {
   ensureStealthStylesheet(document);
   const customList = settings?.customSelectors[hostname] ?? [];
   const allJobs: Array<{ selector: string; custom: boolean }> = [
-    ...BUILTIN_AD_SELECTORS.map((selector) => ({ selector, custom: false })),
+    ...ALL_BUILTIN_AD_SELECTORS.map((selector) => ({ selector, custom: false })),
     ...customList.map((selector) => ({ selector, custom: true })),
   ];
 

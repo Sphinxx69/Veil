@@ -12,7 +12,9 @@ export type ActionType =
   | 'YT_SHORTS_SKIP'
   | 'YT_WALL_BYPASS'
   | 'SPOTIFY_MUTE'
+  | 'SPOTIFY_TAB_MUTED'
   | 'SPOTIFY_AD_BLOCKED'
+  | 'SPOTIFY_AD_LEAK_TRACE'
   | 'SPOTIFY_WARP'
   | 'SPOTIFY_CIRCUIT_BREAKER'
   | 'SPOTIFY_DEEP_SKIP'
@@ -86,6 +88,8 @@ export interface FailSafeState {
 export interface DiagnosticsSnapshot {
   serviceWorkerAlive: boolean;
   dnrSpotifyActive: boolean;
+  spotifySilentRedirectReady: boolean;
+  spotifySilentAssetBytes: number;
   youtubeSeekDegraded: boolean;
   youtubeSeekStallCount: number;
   spotifyCircuitBreakerTripped: boolean;

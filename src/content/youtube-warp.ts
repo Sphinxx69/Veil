@@ -41,7 +41,21 @@ const SKIP_BUTTON_SELECTORS = [
   '.ytp-skip-ad-button',
   '.ytp-ad-skip-button-modern',
   '.ytp-ad-skip-button',
+  '.ytp-ad-skip-button-slot button',
   '.ytp-ad-overlay-close-button',
+];
+
+const SHORTS_AD_SELECTORS = [
+  'ytd-ad-slot-renderer',
+  'ad-badge-view-model',
+  '#ad-badge-container',
+  'reel-player-overlay-renderer [class*="ad-badge"]',
+  'ytd-reel-player-overlay-renderer [class*="ad-badge"]',
+  'ad-button-view-model',
+  'yt-ad-button-view-model',
+  'reel-action-bar-view-model [class*="ad-button"]',
+  'a[href*="googleadservices.com"]',
+  'a[href*="doubleclick.net"]',
 ];
 
 interface UserMediaState {
@@ -299,7 +313,7 @@ function detectAdActive(player: Element): boolean {
   if (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')) {
     return true;
   }
-  const overlay = player.querySelector('.ytp-ad-player-overlay, .ytp-ad-preview-container');
+  const overlay = player.querySelector('.ytp-ad-player-overlay, .ytp-ad-player-overlay-layout');
   if (overlay instanceof HTMLElement) {
     const r = overlay.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) return true;
@@ -432,9 +446,7 @@ function handleShortsAds(): void {
   const activeReel = document.querySelector('ytd-reel-video-renderer[is-active]');
   if (!activeReel || skippedShorts.has(activeReel)) return;
 
-  const adIndicator = activeReel.querySelector(
-    'ytd-ad-slot-renderer, ad-badge-view-model, #ad-badge-container'
-  );
+  const adIndicator = activeReel.querySelector(SHORTS_AD_SELECTORS.join(', '));
   if (!adIndicator) return;
   if (Date.now() - lastShortsSkipAt < SHORTS_COOLDOWN_MS) return;
 
@@ -473,14 +485,14 @@ function handleShortsAds(): void {
 function handleEnforcementModals(): void {
   if (!isEngineActive()) return;
   const dialogs = document.querySelectorAll<HTMLElement>(
-    'ytd-enforcement-message-view-model, tp-yt-paper-dialog'
+    'ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)'
   );
   dialogs.forEach((dialog) => {
     if (bypassedWalls.has(dialog)) return;
     const isEnforcement =
       dialog.tagName === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL' ||
-      Boolean(dialog.querySelector('ytd-enforcement-message-view-model')) ||
-      /ad blockers? (are not allowed|violate)/i.test(dialog.textContent || '');
+      dialog.matches('tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)') ||
+      Boolean(dialog.querySelector('ytd-enforcement-message-view-model'));
     if (!isEnforcement) return;
 
     const target =

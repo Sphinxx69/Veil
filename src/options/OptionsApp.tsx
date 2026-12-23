@@ -19,6 +19,7 @@ import { HardwareSwitch } from '../components/HardwareSwitch';
 import { NoiseOverlay } from '../components/NoiseOverlay';
 import { RollingCounter } from '../components/RollingCounter';
 import { VeilMark } from '../components/VeilMark';
+import { REGIONAL_COVERAGE_BADGES } from '../content/ad-networks';
 import { safeSendMessage } from '../shared/safe-chrome';
 import {
   addCustomSelector,
@@ -96,7 +97,7 @@ const YT_TEST_SNIPPET = `// Run on youtube.com DevTools Console to test Back-to-
 
 const SPOTIFY_TEST_SNIPPET = `// Run on open.spotify.com DevTools Console to test Layer 1 Fetch Spoofer (200 OK {})
 (async () => {
-  const res = await fetch('https://spclient.wg.spotify.com/ad-logic/state/config');
+  const res = await fetch('https://gew4-spclient.spotify.com/ad-logic/state/config');
   console.log('Status:', res.status, 'Body:', await res.text());
 })();`;
 
@@ -107,6 +108,8 @@ export function OptionsApp() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot>({
     serviceWorkerAlive: false,
     ...DEFAULT_FAILSAFE_STATE,
+    spotifySilentRedirectReady: false,
+    spotifySilentAssetBytes: 0,
     mutedTabCount: 0,
     snoozedDomains: {},
     storageBytesUsed: 0,
@@ -1159,6 +1162,29 @@ export function OptionsApp() {
                 </div>
               )}
 
+              {/* Regional Coverage Matrix */}
+              <section className="veil-card flex flex-wrap items-center justify-between gap-4 rounded-xl px-5 py-4">
+                <div>
+                  <div className="font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                    REGIONAL COVERAGE
+                  </div>
+                  <div className="mt-1 text-[12px] text-ink-secondary">
+                    Multi-region ad network registry active without language-locked rules.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {REGIONAL_COVERAGE_BADGES.map((region) => (
+                    <span
+                      key={region}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-hairline bg-well px-2.5 py-1 font-mono text-[10px] tracking-[0.08em] text-ink-primary"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-veil-emerald" />
+                      {region}
+                    </span>
+                  ))}
+                </div>
+              </section>
+
               {/* Engine Health & Fail-Safe Matrix */}
               <section className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
                 <div className="veil-card rounded-xl p-4">
@@ -1190,6 +1216,26 @@ export function OptionsApp() {
                   </div>
                   <div className="mt-1 font-mono text-[10px] text-ink-secondary">
                     Static ruleset managed dynamically
+                  </div>
+                </div>
+
+                <div className="veil-card rounded-xl p-4">
+                  <div className="font-mono text-[10px] tracking-[0.08em] text-ink-muted">
+                    SPOTIFY SILENT-MEDIA REDIRECT
+                  </div>
+                  <div
+                    className={`mt-2 font-mono text-[14px] font-semibold ${
+                      diagnostics.spotifySilentRedirectReady
+                        ? 'text-veil-emerald'
+                        : 'text-ink-secondary'
+                    }`}
+                  >
+                    {diagnostics.spotifySilentRedirectReady ? 'READY' : 'INACTIVE'}
+                  </div>
+                  <div className="mt-1 font-mono text-[10px] text-ink-secondary tabular-nums">
+                    {diagnostics.spotifySilentRedirectReady
+                      ? `noop-0.5s.mp3 · ${formatBytes(diagnostics.spotifySilentAssetBytes)}`
+                      : 'Requires active DNR ruleset and MP3 asset'}
                   </div>
                 </div>
 
